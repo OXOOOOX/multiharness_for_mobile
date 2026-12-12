@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.multiharness/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+coverage/
+.DS_Store
+Thumbs.db
