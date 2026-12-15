@@ -2,7 +2,9 @@ import type { DetectedHarness, HarnessKind } from '@multiharness/protocol';
 import type { HarnessAdapter } from './base.js';
 import { CodexAdapter } from './codex.js';
 import { DeepSeekAdapter } from './deepseek.js';
-import { GeminiAdapter } from './gemini.js';
+import { GeminiAdapter, discoverGeminiModels } from './gemini.js';
+import { discoverCodexModels } from './codexModels.js';
+import { discoverDeepSeekModels } from './deepseekModels.js';
 import { HarnessRemoteAdapter, type HarnessRemoteConfig } from './harnessRemote.js';
 import { SimulatorAdapter } from './simulator.js';
 
@@ -38,5 +40,25 @@ export class AdapterRegistry {
   async detectAll(): Promise<DetectedHarness[]> {
     const list = Array.from(this.adapters.values());
     return Promise.all(list.map((adapter) => adapter.detect()));
+  }
+
+  // Only the Hub plans jobs. Do not start extra discovery processes on workers.
+  async detectForHub(previous?: DetectedHarness[]): Promise<DetectedHarness[]> {
+    const discover = { codex: discoverCodexModels, gemini: discoverGeminiModels, deepseek: discoverDeepSeekModels };
+    return Promise.all([...this.adapters.values()].map(async adapter => {
+      const old = previous?.find(h => h.kind === adapter.kind);
+      const kind = adapter.kind;
+      if (kind !== 'codex' && kind !== 'gemini' && kind !== 'deepseek') return old ?? adapter.detect();
+      const h = await adapter.detect();
+      if (!h.available || !h.binaryPath) return h;
+      try {
+        const assistantModels = await discover[kind](h.binaryPath);
+        return { ...h, assistantModels };
+      } catch {
+        // Isolate transient catalog failures to this client. Don't report CLI
+        // diagnostics that may contain private account or configuration data.
+        return { ...h, available: false, note: '暂时无法读取模型列表，稍后将自动重试。' };
+      }
+    }));
   }
 }

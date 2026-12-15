@@ -1,0 +1,34 @@
+{
+  "manifestVersion": 1,
+  "id": "multiharness-sidebar",
+  "name": "MultiHarness 助理",
+  "version": "0.1.0",
+  "description": "Read-only MultiHarness project sidebar and Web handoff draft composer for Orca.",
+  "minHostApiVersion": "1.9.0",
+  "permissions": {
+    "required": [
+      "workspace:read",
+      "agent:read"
+    ],
+    "optional": [
+      {
+        "permission": "history:read",
+        "reason": "Optional read-only session listing via orca.agent.listSessions (Host API 1.9+)"
+      },
+      {
+        "permission": "workspace:write",
+        "reason": "Optional explicit user-triggered workspace locate via orca.workspace.open"
+      }
+    ]
+  },
+  "entrypoints": {
+    "worker": "./dist/worker.js",
+    "panel": "./dist/panel.js"
+  },
+  "ui": {
+    "sidebar": {
+      "title": "MultiHarness 助理",
+      "sandbox": true
+    }
+  }
+}

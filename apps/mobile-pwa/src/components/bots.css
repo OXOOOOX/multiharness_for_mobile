@@ -1,0 +1,45 @@
+.bot-panel { border-top: 1px solid var(--border); padding-top: 18px; margin-top: 20px; }
+.bot-panel > .card-header { margin-bottom: 12px; }
+.bot-panel .tip-action, .bot-summary > header, .bot-actions, .bot-runs summary, .bot-active, .bot-tip-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.bot-summary, .bot-tip { overflow-wrap: anywhere; }
+.bot-summary {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 13px 13px;
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+.bot-summary > header { font-size: 14px; gap: 8px; }
+.bot-summary > header strong { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.bot-summary > header .icon-button { flex: none; margin-left: auto; height: 26px; width: 26px; }
+.bot-summary p { color: var(--text-muted); margin-top: 5px; }
+.bot-summary .bot-attention { color: var(--warn); }
+.bot-summary .bot-active { color: var(--accent); }
+.bot-actions { margin-top: 11px; gap: 8px; flex-wrap: wrap; }
+.bot-actions .btn { min-height: 30px; padding: 4px 8px; font-size: 13px; gap: 5px; flex: 1; white-space: nowrap; }
+.bot-actions .btn:first-child { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
+.bot-actions .btn:first-child:hover:not(:disabled) { background: #dbdeff; }
+.bot-picker { padding: 6px 9px; font-size: 13px; margin-bottom: 8px; }
+.bot-runs { margin-top: 10px; }
+.bot-runs summary { color: var(--text-muted); }
+.bot-runs summary::-webkit-details-marker { display: none; }
+.bot-runs summary:hover, .bot-runs[open] summary { color: var(--accent); }
+.bot-runs section { border-top: 1px solid var(--border); margin-top: 8px; padding-top: 8px; }
+.bot-tip-tabs { margin: 12px 0 10px; font-size: 13px; color: var(--text-muted); gap: 16px; }
+.bot-tip-tabs button { padding: 5px 0; border-bottom: 2px solid transparent; }
+.bot-tip-tabs button[aria-pressed=true] { color: var(--accent); border-bottom-color: var(--accent); }
+.bot-tip small { display: flex; align-items: center; gap: 6px; }
+.bot-tip .bot-jump { flex-wrap: wrap; }
+.bot-tip .bot-feedback { border-top: 1px solid var(--border); padding-top: 9px; margin-top: 9px; gap: 6px; flex-wrap: wrap; }
+.bot-tip .bot-feedback button { color: var(--text-muted); font-size: 12px; }
+.bot-tip .bot-feedback button:hover { color: var(--accent); }
+.bot-tip.new { border-color: #c3c5f9; }
+.sidebar .bot-links button { min-height: 51px; }
+.sidebar .bot-links button strong { font-size: 14px; font-weight: 550; }
+.sidebar .bot-links > button > svg { color: var(--accent); }
+

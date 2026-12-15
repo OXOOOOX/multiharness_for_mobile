@@ -1,6 +1,5 @@
 import { execFile } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
+import { ProjectGit } from './projectGit.js';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -11,11 +10,11 @@ export interface WorktreeInfo {
 }
 
 export class WorktreeManager {
-  private readonly baseDir: string;
-
-  constructor(dataDir: string) {
-    this.baseDir = path.join(dataDir, 'worktrees');
-  }
+  constructor(
+    dataDir: string,
+    private readonly git = new ProjectGit(undefined, dataDir),
+    private readonly hostId = 'local',
+  ) {}
 
   async isGitRepo(cwd: string): Promise<boolean> {
     try {
@@ -30,28 +29,18 @@ export class WorktreeManager {
     }
   }
 
-  async createWorktree(cwd: string, sessionId: string): Promise<WorktreeInfo | null> {
-    const isRepo = await this.isGitRepo(cwd);
-    if (!isRepo) return null;
+  async createWorktree(cwd: string, sessionId: string): Promise<WorktreeInfo> {
+    const branchName = 'mh/' + sessionId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16);
+    const result = await this.git.handle({ action: 'create', hostId: this.hostId, cwd, branch: branchName });
+    return { worktreePath: result.cwd, branchName };
+  }
 
-    fs.mkdirSync(this.baseDir, { recursive: true });
-    const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16);
-    const branchName = `mh/${safeId}`;
-    const worktreePath = path.join(this.baseDir, safeId);
-
-    if (fs.existsSync(worktreePath)) {
-      return { worktreePath, branchName };
-    }
-
+  async isClean(cwd: string): Promise<boolean> {
     try {
-      await execFileAsync('git', ['worktree', 'add', '-b', branchName, worktreePath, 'HEAD'], {
-        cwd,
-        timeout: 15000,
-        windowsHide: true,
-      });
-      return { worktreePath, branchName };
+      await execFileAsync('git', ['diff', '--quiet', '--'], { cwd, timeout: 4000, windowsHide: true });
+      return true;
     } catch {
-      return null;
+      return false;
     }
   }
 
@@ -72,15 +61,6 @@ export class WorktreeManager {
   }
 
   async removeWorktree(repoCwd: string, worktreePath: string): Promise<void> {
-    if (!fs.existsSync(worktreePath)) return;
-    try {
-      await execFileAsync('git', ['worktree', 'remove', '--force', worktreePath], {
-        cwd: repoCwd,
-        timeout: 10000,
-        windowsHide: true,
-      });
-    } catch {
-      // Best-effort cleanup
-    }
+    await this.git.handle({ action: 'remove', hostId: this.hostId, cwd: repoCwd, worktreePath });
   }
 }

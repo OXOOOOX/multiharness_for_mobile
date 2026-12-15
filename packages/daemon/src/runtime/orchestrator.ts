@@ -18,14 +18,36 @@ export interface OrchestratorDeps {
   mailboxRouter: MailboxRouter;
   approvalGate: ApprovalGate;
   dispatchCreateSession: (input: CreateSessionInput) => Promise<SessionSummary>;
-  waitForSessionDone: (sessionId: string, timeoutMs?: number) => Promise<SessionSummary | null>;
+  waitForSessionDone: (sessionId: string, timeoutMs?: number, signal?: AbortSignal) => Promise<SessionSummary | null>;
 }
 
 export class CollabOrchestrator {
   private readonly listeners = new Set<(task: CollabTask) => void>();
   private readonly runningPipelines = new Set<Promise<void>>();
 
-  constructor(private readonly deps: OrchestratorDeps) {}
+  private readonly shutdownController = new AbortController();
+
+  constructor(private readonly deps: OrchestratorDeps) {
+    // A legacy CLI pipeline cannot resume its in-memory handoff after a Hub restart.
+    const waitingHandoffs = new Set<string>();
+    for (const task of deps.store.listTasks(-1)) {
+      if (task.status !== 'running' && task.status !== 'awaiting_approval') continue;
+      const step = task.steps[task.currentStepIndex];
+      if (task.status === 'awaiting_approval' && step?.sessionId) waitingHandoffs.add(step.sessionId);
+      this.failTask(task, '调度服务已重启，协作中断。请检查执行主机上的会话后再试。');
+    }
+    deps.approvalGate.expireOrphans(waitingHandoffs);
+  }
+
+  private failTask(task: CollabTask, reason: string): void {
+    const step = task.steps[task.currentStepIndex];
+    if (step) {
+      if (step.status !== 'completed') step.status = 'failed';
+      step.summary = reason;
+    }
+    task.status = 'failed';
+    this.emitTask(task);
+  }
 
   onTaskUpdate(listener: (task: CollabTask) => void): () => void {
     this.listeners.add(listener);
@@ -41,34 +63,24 @@ export class CollabOrchestrator {
   }
 
   async launchPreset(input: CollabWorkflowPresetInput): Promise<CollabTask> {
+    this.shutdownController.signal.throwIfAborted();
     const cwd = input.cwd?.trim() || this.deps.defaultCwd;
     const now = new Date().toISOString();
-    const steps: CollabStep[] = [
-      {
-        stepIndex: 0,
-        role: 'planner',
-        hostId: input.planner.hostId || this.deps.hubHostId,
-        harness: input.planner.harness,
-        remoteAgentId: input.planner.remoteAgentId,
+    const roles = ['planner', 'coder', 'reviewer'] as const;
+    const steps: CollabStep[] = roles.map((role, stepIndex) => {
+      const target = input[role];
+      const hostId = target.hostId || this.deps.hubHostId;
+      return {
+        stepIndex,
+        role,
+        hostId,
+        harness: target.harness,
+        remoteAgentId: target.remoteAgentId,
+        // Let the target resolve its own default instead of sending the Hub's path.
+        cwd: target.cwd?.trim() || input.cwd?.trim() || (hostId === this.deps.hubHostId ? cwd : undefined),
         status: 'pending',
-      },
-      {
-        stepIndex: 1,
-        role: 'coder',
-        hostId: input.coder.hostId || this.deps.hubHostId,
-        harness: input.coder.harness,
-        remoteAgentId: input.coder.remoteAgentId,
-        status: 'pending',
-      },
-      {
-        stepIndex: 2,
-        role: 'reviewer',
-        hostId: input.reviewer.hostId || this.deps.hubHostId,
-        harness: input.reviewer.harness,
-        remoteAgentId: input.reviewer.remoteAgentId,
-        status: 'pending',
-      },
-    ];
+      };
+    });
 
     const task: CollabTask = {
       id: `tsk_${crypto.randomUUID().slice(0, 12)}`,
@@ -93,12 +105,14 @@ export class CollabOrchestrator {
   }
 
   private async runPipeline(task: CollabTask): Promise<void> {
+    const { signal } = this.shutdownController;
     let previousContext = '';
     let previousArtifacts: Array<Omit<ArtifactAttachment, 'id' | 'sizeBytes'>> = [];
     let previousSender: SessionSummary['address'] | 'human' = 'human';
 
     try {
       for (let idx = 0; idx < task.steps.length; idx++) {
+        signal.throwIfAborted();
         const step = task.steps[idx];
         task.currentStepIndex = idx;
         step.status = 'running';
@@ -110,7 +124,7 @@ export class CollabOrchestrator {
           harness: step.harness,
           remoteAgentId: step.remoteAgentId,
           prompt: rolePrompt,
-          cwd: task.cwd,
+          cwd: step.cwd,
           title: `[${step.role.toUpperCase()}] ${task.title}`,
           useWorktree: task.useWorktree && step.role === 'coder',
           requireApprovalBeforeApply: task.requireHandoffApproval && step.role === 'coder',
@@ -118,6 +132,7 @@ export class CollabOrchestrator {
           role: step.role,
         });
 
+        this.checkStepSession(task, step, session);
         step.sessionId = session.sessionId;
         this.emitTask(task);
 
@@ -133,21 +148,15 @@ export class CollabOrchestrator {
           });
         }
 
-        const completed = await this.deps.waitForSessionDone(session.sessionId);
-        if (!completed || completed.status === 'failed' || completed.status === 'aborted') {
-          step.status = 'failed';
-          step.summary = completed?.lastMessagePreview || 'Step failed or aborted';
-          task.status = 'failed';
-          this.emitTask(task);
-          return;
-        }
+        const completed = await this.waitForCompletion(task, step, session);
 
         step.status = 'completed';
-        step.summary = completed.lastMessagePreview || 'Completed';
+        const output = this.readOutput(completed);
+        step.summary = output;
         previousSender = completed.address;
         previousContext = [
           `上一阶段（${step.role} / ${completed.harness} @ ${completed.hostId}）输出摘要：`,
-          completed.lastMessagePreview || '(无摘要)',
+          output,
         ].join('\n');
 
         const nextArtifacts: Array<Omit<ArtifactAttachment, 'id' | 'sizeBytes'>> = [
@@ -155,7 +164,7 @@ export class CollabOrchestrator {
             name: `${step.role}-handoff.md`,
             kind: 'markdown',
             mimeType: 'text/markdown; charset=utf-8',
-            content: `# ${step.role.toUpperCase()} 阶段交付\n\n- Host: \`${completed.hostId}\`\n- Harness: \`${completed.harness}\`\n\n## 摘要\n${completed.lastMessagePreview || '(无)'}\n`,
+            content: `# ${step.role.toUpperCase()} 阶段交付\n\n- Host: \`${completed.hostId}\`\n- Harness: \`${completed.harness}\`\n\n## 摘要\n${output}\n`,
           },
         ];
         if (completed.latestDiff) {
@@ -179,11 +188,11 @@ export class CollabOrchestrator {
             commandOrAction: `Handoff to ${task.steps[idx + 1].harness} @ ${task.steps[idx + 1].hostId}`,
             risk: 'low',
             diffPreview: completed.latestDiff,
+            signal,
           });
           const res = await promise;
           if (res.decision === 'deny') {
-            task.status = 'failed';
-            this.emitTask(task);
+            this.failTask(task, '用户拒绝交接，后续步骤已停止。');
             return;
           }
           task.status = 'running';
@@ -205,10 +214,45 @@ export class CollabOrchestrator {
       task.status = 'completed';
       this.emitTask(task);
     } catch (err) {
-      task.status = 'failed';
-      this.emitTask(task);
-      void err;
+      this.failTask(task, err instanceof Error ? err.message : String(err));
     }
+  }
+
+  private checkStepSession(task: CollabTask, step: CollabStep, session: SessionSummary): void {
+    const address = session.address;
+    if (session.taskId !== task.id || session.hostId !== step.hostId || session.harness !== step.harness ||
+        address.hostId !== step.hostId || address.harness !== step.harness || address.sessionId !== session.sessionId ||
+        (step.sessionId && session.sessionId !== step.sessionId) ||
+        (step.remoteAgentId && session.remoteAgentId !== step.remoteAgentId)) {
+      throw new Error('协作步骤返回了其他任务或会话的结果，已停止交接。');
+    }
+  }
+
+  private async waitForCompletion(task: CollabTask, step: CollabStep, session: SessionSummary): Promise<SessionSummary> {
+    const { signal } = this.shutdownController;
+    for (;;) {
+      signal.throwIfAborted();
+      // The wait timeout is a status checkpoint, never proof that the command exited.
+      const current = await this.deps.waitForSessionDone(session.sessionId, undefined, signal);
+      signal.throwIfAborted();
+      if (!current) throw new Error('执行会话不存在。');
+      this.checkStepSession(task, step, current);
+      if (current.status === 'completed') return current;
+      if (current.status === 'failed' || current.status === 'aborted') {
+        throw new Error(current.lastMessagePreview || '执行失败或已中止。');
+      }
+    }
+  }
+
+  private readOutput(session: SessionSummary): string {
+    const chunks: string[] = [];
+    for (const event of this.deps.store.listSessionEvents(session.sessionId, -1)) {
+      if (event.address.hostId !== session.hostId || event.address.harness !== session.harness ||
+          event.address.sessionId !== session.sessionId || event.type !== 'chunk') continue;
+      if (event.role === 'system' && event.text.startsWith('[Prompt]')) chunks.length = 0;
+      if (event.role === 'assistant') chunks.push(event.text);
+    }
+    return chunks.join('').trim().slice(-16_384) || session.lastMessagePreview || '(无摘要)';
   }
 
   private buildStepPrompt(
@@ -255,6 +299,7 @@ export class CollabOrchestrator {
   }
 
   async shutdown(): Promise<void> {
+    this.shutdownController.abort();
     await Promise.allSettled(Array.from(this.runningPipelines));
   }
 }

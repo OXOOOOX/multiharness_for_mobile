@@ -1,8 +1,27 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  directoryKey,
+  type AntigravityBinding,
+  type AuthSessionInfo,
+  type EditProjectGroup,
+  type EditSuggestion,
+  type ExecutionPlan,
+  type ExperimentComparison,
+  type OrcaBinding,
+  type OrcaDraft,
+  type PatchTransferRecord,
+  type SavedSuggestion,
+  type ProjectGroup,
+  type SourceCapabilityProfile,
+  type VisibilityAck,
+} from '@multiharness/protocol';
 import type {
   ApprovalRequest,
+  AssistantJob,
+  JobExecution,
+  ProjectBot,
   CollabTask,
   HarnessKind,
   HostInfo,
@@ -27,6 +46,22 @@ export class SqliteStore {
 
   private migrate(): void {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS project_bots (
+        id TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        fingerprint TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS saved_suggestions (
+        id TEXT PRIMARY KEY,
+        payload TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS project_groups (
+        id TEXT PRIMARY KEY,
+        payload TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS hosts (
         host_id TEXT PRIMARY KEY,
         payload TEXT NOT NULL,
@@ -51,6 +86,13 @@ export class SqliteStore {
       );
       CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
 
+      CREATE TABLE IF NOT EXISTS native_requests (
+        session_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        PRIMARY KEY(session_id, request_id)
+      );
+
       CREATE TABLE IF NOT EXISTS approvals (
         approval_id TEXT PRIMARY KEY,
         session_id TEXT NOT NULL,
@@ -74,6 +116,21 @@ export class SqliteStore {
         payload TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS assistant_jobs (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        status TEXT NOT NULL,
+        payload TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_jobs_thread ON assistant_jobs(thread_id, updated_at);
+
+      CREATE TABLE IF NOT EXISTS executions (
+        id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        payload TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS usage_ledger (
         id TEXT PRIMARY KEY,
         session_id TEXT NOT NULL,
@@ -84,11 +141,244 @@ export class SqliteStore {
         total_tokens INTEGER NOT NULL,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS source_capabilities (
+        scope_key TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS external_bindings (
+        binding_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        host_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS handoff_drafts (
+        draft_id TEXT PRIMARY KEY,
+        binding_id TEXT,
+        expires_at TEXT NOT NULL,
+        payload TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS auth_sessions (
+        session_hash TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        scope_json TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        payload TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS visibility_acks (
+        ack_key TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        acknowledged_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS patch_transfers (
+        transfer_id TEXT PRIMARY KEY,
+        request_id TEXT UNIQUE NOT NULL,
+        status TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS plan_executions (
+        plan_id TEXT PRIMARY KEY,
+        parent_job_id TEXT,
+        status TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS experiments (
+        experiment_id TEXT PRIMARY KEY,
+        request_id TEXT UNIQUE NOT NULL,
+        status TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
+    const versionRow = this.db.prepare('PRAGMA user_version').get() as { user_version: number } | undefined;
+    if ((versionRow?.user_version ?? 0) < 2) {
+      this.db.exec('PRAGMA user_version = 2;');
+    }
+  }
+
+  withTransaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT;');
+      return result;
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  getSchemaVersion(): number {
+    const row = this.db.prepare('PRAGMA user_version').get() as { user_version: number } | undefined;
+    return row?.user_version ?? 0;
   }
 
   close(): void {
     this.db.close();
+  }
+
+  getJob(id: string): AssistantJob | undefined {
+    const row = this.db.prepare('SELECT payload FROM assistant_jobs WHERE id = ?').get(id);
+    return row ? JSON.parse(String(row.payload)) : undefined;
+  }
+
+  saveJob(job: AssistantJob): void {
+    this.db.prepare(`
+      INSERT INTO assistant_jobs (id, thread_id, updated_at, status, payload) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at, status=excluded.status,
+        payload=excluded.payload
+    `).run(job.id, job.threadId, job.updatedAt, job.status, JSON.stringify(job));
+  }
+
+  listJobs(threadId?: string): AssistantJob[] {
+    const rows = threadId
+      ? this.db.prepare('SELECT payload FROM assistant_jobs WHERE thread_id=? ORDER BY rowid DESC LIMIT 12').all(threadId)
+      : this.db.prepare(`SELECT payload FROM assistant_jobs WHERE rowid IN
+          (SELECT rowid FROM assistant_jobs ORDER BY updated_at DESC LIMIT 150)
+          OR status IN ('planning','awaiting_approval','dispatching','running','reconnecting')
+          ORDER BY updated_at DESC`).all();
+    return rows.map(row => JSON.parse(String(row.payload)));
+  }
+
+  getExecution(id: string): JobExecution | undefined {
+    const row = this.db.prepare('SELECT payload FROM executions WHERE id=?').get(id);
+    return row ? JSON.parse(String(row.payload)) : undefined;
+  }
+
+  inFlightJobs(): AssistantJob[] {
+    const rows = this.db.prepare(`SELECT payload FROM assistant_jobs
+      WHERE status IN ('dispatching','running','reconnecting')`).all();
+    return rows.map(row => JSON.parse(String(row.payload)));
+  }
+
+  claimExecution(execution: JobExecution): boolean {
+    const insert = this.db.prepare('INSERT OR IGNORE INTO executions (id, status, payload) VALUES (?, ?, ?)');
+    return insert.run(execution.id, execution.status, JSON.stringify(execution)).changes === 1;
+  }
+
+  finishExecution(execution: JobExecution): void {
+    this.db.prepare("UPDATE executions SET status=?, payload=? WHERE id=? AND status='running'")
+      .run(execution.status, JSON.stringify(execution), execution.id);
+  }
+
+  interruptExecutions(): void {
+    this.db.exec(`UPDATE executions SET status='interrupted',
+      payload=json_set(payload, '$.status', 'interrupted', '$.error', '执行服务已重启，任务中断，请确认后重新提交。')
+      WHERE status='running'`);
+  }
+
+  listBots(): ProjectBot[] {
+    return this.db.prepare('SELECT payload FROM project_bots ORDER BY rowid').all()
+      .map(row => JSON.parse(String(row.payload)) as ProjectBot);
+  }
+
+  getBot(id: string): ProjectBot | undefined {
+    const row = this.db.prepare('SELECT payload FROM project_bots WHERE id = ?').get(id);
+    return row ? JSON.parse(String(row.payload)) : undefined;
+  }
+
+  botFingerprint(id: string): string | undefined {
+    const row = this.db.prepare('SELECT fingerprint FROM project_bots WHERE id = ?').get(id);
+    return typeof row?.fingerprint === 'string' ? row.fingerprint : undefined;
+  }
+
+  // Keep the run, its suggestions, and the successful observation together.
+  saveBot(bot: ProjectBot, fingerprint?: string): void {
+    this.db.prepare(`INSERT INTO project_bots (id,payload,fingerprint) VALUES (?,?,?)
+      ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,
+        fingerprint=coalesce(excluded.fingerprint,project_bots.fingerprint)`)
+      .run(bot.id, JSON.stringify(bot), fingerprint ?? null);
+  }
+
+  deleteBot(id: string): void {
+    this.db.prepare('DELETE FROM project_bots WHERE id=?').run(id);
+  }
+
+  savedSuggestions(): SavedSuggestion[] {
+    return this.db.prepare('SELECT payload FROM saved_suggestions ORDER BY rowid DESC').all()
+      .map(row => JSON.parse(String(row.payload)) as SavedSuggestion);
+  }
+
+  editSuggestion(input: EditSuggestion): SavedSuggestion[] {
+    if (input?.action === 'remove' && typeof input.id === 'string') {
+      this.db.prepare('DELETE FROM saved_suggestions WHERE id=?').run(input.id);
+    } else if (input?.action === 'save' && input.item) {
+      const { hostId, cwd, text, source, rowKey } = input.item;
+      if (!this.listHosts().some(h => h.hostId === hostId) ||
+          typeof cwd !== 'string' || !cwd || cwd.length > 4096 ||
+          typeof text !== 'string' || !text.trim() || text.length > 1500 ||
+          typeof source !== 'string' || source.length > 100 ||
+          (rowKey !== undefined && (typeof rowKey !== 'string' || rowKey.length > 12000))) {
+        throw new Error('建议内容或目标无效。');
+      }
+      const items = this.savedSuggestions();
+      const key = directoryKey({ hostId, cwd });
+      if (items.some(s => directoryKey(s) === key && s.text === text && s.rowKey === rowKey)) return items;
+      if (items.length >= 500) throw new Error('已保存 500 条建议，请先清理过期建议。');
+      const id = crypto.randomUUID();
+      const item = { id, hostId, cwd, text, source, rowKey, createdAt: new Date().toISOString() };
+      this.db.prepare('INSERT INTO saved_suggestions (id,payload) VALUES (?,?)').run(id, JSON.stringify(item));
+    } else throw new Error('无效的建议操作。');
+    return this.savedSuggestions();
+  }
+
+  listProjectGroups(): ProjectGroup[] {
+    return this.db.prepare('SELECT payload FROM project_groups ORDER BY rowid').all()
+      .map(row => JSON.parse(String(row.payload)) as ProjectGroup);
+  }
+
+  // Only the hub edits these labels. Paths are revalidated on the owning device
+  // whenever they are used, even if a link was saved while that device was offline.
+  editProjectGroup(input: EditProjectGroup): { groups: ProjectGroup[]; saved?: ProjectGroup } {
+    const groups = this.listProjectGroups();
+    if (!input || !['save', 'forget'].includes(input.action)) throw new Error('未知的项目操作。');
+    if (input.id !== undefined || input.action === 'forget') {
+      const current = groups.find(g => g.id === input.id);
+      if (!current || current.revision !== input.revision) throw new Error('项目已变化，请刷新后再试。');
+    }
+    if (input.action === 'forget') {
+      this.db.prepare('DELETE FROM project_groups WHERE id=?').run(input.id);
+      return { groups: this.listProjectGroups() };
+    }
+    if (typeof input.name !== 'string' || !input.name.trim() || input.name.length > 100 ||
+        !Array.isArray(input.members) || !input.members.length || input.members.length > 32) {
+      throw new Error('请填写项目名称和 1 到 32 个项目目录。');
+    }
+    const occupied = new Set(groups.filter(g => g.id !== input.id).flatMap(g => g.members.map(directoryKey)));
+    const hosts = this.listHosts();
+    const members = input.members.map(m => {
+      const host = hosts.find(h => h.hostId === m?.hostId && h.mode !== 'hub-only');
+      if (!host || typeof m.cwd !== 'string' || m.cwd.length > 4096 || /[\0\r\n]/.test(m.cwd)) {
+        throw new Error('项目目录或执行设备无效。');
+      }
+      const paths = host.platform === 'win32' ? path.win32 : path.posix;
+      const cwd = m.cwd.trim();
+      if (!paths.isAbsolute(cwd) || (host.platform === 'win32' && !/^[a-z]:[\\/]|^\\\\/i.test(cwd))) {
+        throw new Error('请填写执行设备上的绝对路径。');
+      }
+      const member = { hostId: host.hostId, cwd: paths.normalize(cwd) };
+      const key = directoryKey(member);
+      if (occupied.has(key)) throw new Error('该目录已关联，请先从原项目移除重复目录。');
+      occupied.add(key);
+      return member;
+    });
+    const saved = { id: input.id ?? crypto.randomUUID(), name: input.name.trim(), members,
+      revision: input.id ? input.revision! + 1 : 1 };
+    this.db.prepare('INSERT INTO project_groups (id,payload) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload')
+      .run(saved.id, JSON.stringify(saved));
+    return { groups: this.listProjectGroups(), saved };
   }
 
   upsertHost(host: HostInfo): void {
@@ -135,9 +425,35 @@ export class SqliteStore {
     return row ? (JSON.parse(row.payload) as SessionSummary) : null;
   }
 
+  findNative(hostId: string, harness: HarnessKind, externalId: string): SessionSummary | null {
+    const row = this.db.prepare(`SELECT payload FROM sessions WHERE host_id=? AND harness=?
+      AND json_type(payload,'$.native')='object' AND json_extract(payload,'$.externalSessionId')=?`)
+      .get(hostId, harness, externalId);
+    return row ? JSON.parse(String(row.payload)) : null;
+  }
+
+  findBridge(hostId: string, remoteAgentId: string, externalId: string): SessionSummary | null {
+    const row = this.db.prepare(`SELECT payload FROM sessions WHERE host_id=? AND harness='harness_remote'
+      AND json_extract(payload,'$.remoteAgentId')=? AND json_extract(payload,'$.externalSessionId')=?`)
+      .get(hostId, remoteAgentId, externalId);
+    return row ? JSON.parse(String(row.payload)) : null;
+  }
+
+  claimNativeRequest(sessionId: string, requestId: string, digest: string): boolean {
+    const inserted = this.db.prepare('INSERT OR IGNORE INTO native_requests VALUES (?,?,?)')
+      .run(sessionId, requestId, digest);
+    if (inserted.changes) return true;
+    const prev = this.db.prepare('SELECT digest FROM native_requests WHERE session_id=? AND request_id=?')
+      .get(sessionId, requestId);
+    if (prev?.digest !== digest) throw new Error('请求 ID 已用于其他操作。');
+    return false;
+  }
+
   listSessions(limit = 100): SessionSummary[] {
     const rows = this.db
-      .prepare('SELECT payload FROM sessions ORDER BY updated_at DESC LIMIT ?')
+      .prepare(`SELECT payload FROM sessions WHERE status IN ('running','awaiting_approval','awaiting_input')
+          OR rowid IN (SELECT rowid FROM sessions ORDER BY updated_at DESC LIMIT ?)
+          ORDER BY updated_at DESC`)
       .all(limit) as Array<{ payload: string }>;
     return rows.map((r) => JSON.parse(r.payload) as SessionSummary);
   }
@@ -184,7 +500,9 @@ export class SqliteStore {
 
   listApprovals(limit = 100): ApprovalRequest[] {
     const rows = this.db
-      .prepare('SELECT payload FROM approvals ORDER BY created_at DESC LIMIT ?')
+      .prepare(`SELECT payload FROM approvals WHERE state='pending'
+          OR rowid IN (SELECT rowid FROM approvals ORDER BY created_at DESC LIMIT ?)
+          ORDER BY created_at DESC`)
       .all(limit) as Array<{ payload: string }>;
     return rows.map((r) => JSON.parse(r.payload) as ApprovalRequest);
   }
@@ -313,5 +631,190 @@ export class SqliteStore {
       byHost: byHostRows,
       totals: totalsRow,
     };
+  }
+
+  upsertSourceCapability(profile: SourceCapabilityProfile): void {
+    this.db.prepare(`
+      INSERT INTO source_capabilities (scope_key, payload, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(scope_key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at
+    `).run(profile.scopeKey, JSON.stringify(profile), profile.verifiedAt);
+  }
+
+  listSourceCapabilities(hostId?: string): SourceCapabilityProfile[] {
+    const rows = this.db.prepare('SELECT payload FROM source_capabilities ORDER BY updated_at DESC').all() as Array<{ payload: string }>;
+    const all = rows.map(r => JSON.parse(r.payload) as SourceCapabilityProfile);
+    return hostId ? all.filter(c => c.hostId === hostId) : all;
+  }
+
+  deleteSourceCapabilities(hostId?: string): void {
+    if (!hostId) {
+      this.db.exec('DELETE FROM source_capabilities');
+      return;
+    }
+    const items = this.listSourceCapabilities(hostId);
+    const del = this.db.prepare('DELETE FROM source_capabilities WHERE scope_key = ?');
+    for (const item of items) del.run(item.scopeKey);
+  }
+
+  upsertExternalBinding(bindingId: string, kind: 'orca' | 'antigravity', hostId: string, payload: OrcaBinding | AntigravityBinding, updatedAt: string): void {
+    this.db.prepare(`
+      INSERT INTO external_bindings (binding_id, kind, host_id, payload, updated_at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(binding_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at
+    `).run(bindingId, kind, hostId, JSON.stringify(payload), updatedAt);
+  }
+
+  getExternalBinding<T>(bindingId: string): T | null {
+    const row = this.db.prepare('SELECT payload FROM external_bindings WHERE binding_id = ?').get(bindingId) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as T) : null;
+  }
+
+  listExternalBindings<T>(kind?: 'orca' | 'antigravity'): T[] {
+    const rows = (kind
+      ? this.db.prepare('SELECT payload FROM external_bindings WHERE kind = ? ORDER BY updated_at DESC').all(kind)
+      : this.db.prepare('SELECT payload FROM external_bindings ORDER BY updated_at DESC').all()) as Array<{ payload: string }>;
+    return rows.map(r => JSON.parse(r.payload) as T);
+  }
+
+  deleteExternalBinding(bindingId: string): void {
+    this.db.prepare('DELETE FROM external_bindings WHERE binding_id = ?').run(bindingId);
+  }
+
+  saveHandoffDraft(draft: OrcaDraft): void {
+    this.db.prepare(`
+      INSERT INTO handoff_drafts (draft_id, binding_id, expires_at, payload) VALUES (?, ?, ?, ?)
+      ON CONFLICT(draft_id) DO UPDATE SET payload = excluded.payload, expires_at = excluded.expires_at
+    `).run(draft.draftId, draft.bindingId, draft.expiresAt, JSON.stringify(draft));
+  }
+
+  getHandoffDraft(draftId: string): OrcaDraft | null {
+    const row = this.db.prepare('SELECT payload FROM handoff_drafts WHERE draft_id = ?').get(draftId) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as OrcaDraft) : null;
+  }
+
+  deleteHandoffDraftsForBinding(bindingId: string): void {
+    this.db.prepare('DELETE FROM handoff_drafts WHERE binding_id = ?').run(bindingId);
+  }
+
+  purgeExpiredDrafts(nowIso = new Date().toISOString()): void {
+    this.db.prepare('DELETE FROM handoff_drafts WHERE expires_at <= ?').run(nowIso);
+  }
+
+  saveAuthSession(sessionHash: string, info: AuthSessionInfo): void {
+    this.db.prepare(`
+      INSERT INTO auth_sessions (session_hash, kind, scope_json, expires_at, revoked_at, payload)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(session_hash) DO UPDATE SET revoked_at = excluded.revoked_at, payload = excluded.payload
+    `).run(sessionHash, info.kind, JSON.stringify(info.scope ?? {}), info.expiresAt, info.revokedAt ?? null, JSON.stringify(info));
+  }
+
+  getAuthSession(sessionHash: string): AuthSessionInfo | null {
+    const row = this.db.prepare('SELECT payload FROM auth_sessions WHERE session_hash = ?').get(sessionHash) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as AuthSessionInfo) : null;
+  }
+
+  listAuthSessions(): Array<{ sessionHash: string; info: AuthSessionInfo }> {
+    const rows = this.db.prepare('SELECT session_hash, payload FROM auth_sessions').all() as Array<{ session_hash: string; payload: string }>;
+    return rows.map(r => ({ sessionHash: r.session_hash, info: JSON.parse(r.payload) as AuthSessionInfo }));
+  }
+
+  revokeAuthSession(sessionHash: string, revokedAt = new Date().toISOString()): void {
+    const cur = this.getAuthSession(sessionHash);
+    if (!cur) return;
+    const next: AuthSessionInfo = { ...cur, revokedAt };
+    this.saveAuthSession(sessionHash, next);
+  }
+
+  revokeAuthSessionsByKind(kind: AuthSessionInfo['kind'], revokedAt = new Date().toISOString()): void {
+    for (const { sessionHash, info } of this.listAuthSessions()) {
+      if (info.kind === kind && !info.revokedAt) {
+        this.saveAuthSession(sessionHash, { ...info, revokedAt });
+      }
+    }
+  }
+
+  revokeAuthSessionsByBinding(bindingId: string, revokedAt = new Date().toISOString()): void {
+    for (const { sessionHash, info } of this.listAuthSessions()) {
+      if (info.scope?.bindingId === bindingId && !info.revokedAt) {
+        this.saveAuthSession(sessionHash, { ...info, revokedAt });
+      }
+    }
+  }
+
+  getVisibilityAck(ackKey: string): VisibilityAck | null {
+    const row = this.db.prepare('SELECT payload FROM visibility_acks WHERE ack_key = ?').get(ackKey) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as VisibilityAck) : null;
+  }
+
+  saveVisibilityAck(ack: VisibilityAck): void {
+    this.db.prepare(`
+      INSERT INTO visibility_acks (ack_key, payload, acknowledged_at) VALUES (?, ?, ?)
+      ON CONFLICT(ack_key) DO UPDATE SET payload = excluded.payload, acknowledged_at = excluded.acknowledged_at
+    `).run(ack.ackKey, JSON.stringify(ack), ack.acknowledgedAt);
+  }
+
+  savePatchTransfer(record: PatchTransferRecord): void {
+    this.db.prepare(`
+      INSERT INTO patch_transfers (transfer_id, request_id, status, payload, updated_at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(transfer_id) DO UPDATE SET status = excluded.status, payload = excluded.payload, updated_at = excluded.updated_at
+    `).run(record.transferId, record.requestId, record.status, JSON.stringify(record), record.updatedAt);
+  }
+
+  getPatchTransfer(transferId: string): PatchTransferRecord | null {
+    const row = this.db.prepare('SELECT payload FROM patch_transfers WHERE transfer_id = ?').get(transferId) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as PatchTransferRecord) : null;
+  }
+
+  getPatchTransferByRequestId(requestId: string): PatchTransferRecord | null {
+    const row = this.db.prepare('SELECT payload FROM patch_transfers WHERE request_id = ?').get(requestId) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as PatchTransferRecord) : null;
+  }
+
+  listPatchTransfers(limit = 50): PatchTransferRecord[] {
+    const rows = this.db.prepare('SELECT payload FROM patch_transfers ORDER BY updated_at DESC LIMIT ?').all(limit) as Array<{ payload: string }>;
+    return rows.map(r => JSON.parse(r.payload) as PatchTransferRecord);
+  }
+
+  savePlan(plan: ExecutionPlan): void {
+    this.db.prepare(`
+      INSERT INTO plan_executions (plan_id, parent_job_id, status, payload, updated_at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(plan_id) DO UPDATE SET status = excluded.status, payload = excluded.payload, updated_at = excluded.updated_at
+    `).run(plan.planId, plan.parentJobId ?? null, plan.status, JSON.stringify(plan), plan.updatedAt);
+  }
+
+  getPlan(planId: string): ExecutionPlan | null {
+    const row = this.db.prepare('SELECT payload FROM plan_executions WHERE plan_id = ?').get(planId) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as ExecutionPlan) : null;
+  }
+
+  getPlanByRequestId(requestId: string): ExecutionPlan | null {
+    const row = this.db.prepare("SELECT payload FROM plan_executions WHERE json_extract(payload, '$.requestId') = ?").get(requestId) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as ExecutionPlan) : null;
+  }
+
+  listPlans(limit = 50): ExecutionPlan[] {
+    const rows = this.db.prepare('SELECT payload FROM plan_executions ORDER BY updated_at DESC LIMIT ?').all(limit) as Array<{ payload: string }>;
+    return rows.map(r => JSON.parse(r.payload) as ExecutionPlan);
+  }
+
+  saveExperiment(exp: ExperimentComparison): void {
+    this.db.prepare(`
+      INSERT INTO experiments (experiment_id, request_id, status, payload, updated_at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(experiment_id) DO UPDATE SET status = excluded.status, payload = excluded.payload, updated_at = excluded.updated_at
+    `).run(exp.experimentId, exp.requestId, exp.status, JSON.stringify(exp), exp.updatedAt);
+  }
+
+  getExperiment(experimentId: string): ExperimentComparison | null {
+    const row = this.db.prepare('SELECT payload FROM experiments WHERE experiment_id = ?').get(experimentId) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as ExperimentComparison) : null;
+  }
+
+  getExperimentByRequestId(requestId: string): ExperimentComparison | null {
+    const row = this.db.prepare('SELECT payload FROM experiments WHERE request_id = ?').get(requestId) as { payload: string } | undefined;
+    return row ? (JSON.parse(row.payload) as ExperimentComparison) : null;
+  }
+
+  listExperiments(limit = 50): ExperimentComparison[] {
+    const rows = this.db.prepare('SELECT payload FROM experiments ORDER BY updated_at DESC LIMIT ?').all(limit) as Array<{ payload: string }>;
+    return rows.map(r => JSON.parse(r.payload) as ExperimentComparison);
   }
 }

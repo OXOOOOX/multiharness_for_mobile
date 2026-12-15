@@ -1,0 +1,1504 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  AgentMode,
+  ApprovalRequest,
+  AssistantJob,
+  AssistantKind,
+  ExecutionPlan,
+  ExperimentComparison,
+  ExternalVisibility,
+  HostInfo,
+  JobStatus,
+  LrTrialMetrics,
+  OrcaDraft,
+  PlanStep,
+  ResolveApprovalInput,
+  SessionSummary,
+  SubmitExperimentInput,
+  SubmitJobInput,
+  SubmitPlanInput,
+} from '@multiharness/protocol';
+import {
+  AlertTriangle,
+  ArrowUp,
+  ArrowUpRight,
+  BarChart2,
+  Check,
+  ChevronDown,
+  CircleCheck,
+  EyeOff,
+  FlaskConical,
+  Folder,
+  Layers,
+  LoaderCircle,
+  PanelRight,
+  Plus,
+  Route,
+  ShieldCheck,
+  Square,
+  X,
+} from 'lucide-react';
+import { navigation, platformLabel } from './HostBar';
+import { AgentIcon, brandStyle } from './AgentIcon';
+import {
+  clearDraft,
+  loadDraft,
+  newRequestId,
+  saveDraft,
+  type FollowUpNativeProposal,
+  type MultiHarnessApi,
+} from '../lib/api';
+
+const AssistantIcon = navigation.assistant.icon;
+
+export const assistantNames: Record<AssistantKind, string> = {
+  codex: 'Codex',
+  gemini: 'Gemini',
+  deepseek: 'DeepSeek',
+};
+
+type Selection = Pick<SubmitJobInput, 'model' | 'thinking'>;
+type Preferences = { assistant?: AssistantKind } & Partial<Record<AssistantKind, Selection>>;
+
+export function preferenceKey(url: string, hostId?: string) {
+  if (!hostId) return '';
+  try {
+    // Do not include any URL credentials, query string or pairing token.
+    const { origin, pathname } = new URL(url || '/', window.location.origin);
+    return 'multiharness.assistant.' + JSON.stringify([origin, pathname, hostId]);
+  } catch {
+    return '';
+  }
+}
+
+export function readPreferences(key: string): Preferences {
+  if (!key) return {};
+  try {
+    const stored = JSON.parse(localStorage.getItem(key) || '{}');
+    const prefs: Preferences = {};
+    for (const id of Object.keys(assistantNames) as AssistantKind[]) {
+      if (stored.assistant === id) prefs.assistant = id;
+      const choice = stored[id];
+      if (typeof choice?.model === 'string' && typeof choice?.thinking === 'string') {
+        prefs[id] = { model: choice.model, thinking: choice.thinking };
+      }
+    }
+    return prefs;
+  } catch {
+    return {};
+  }
+}
+
+const levels = new Map(
+  Object.entries({
+    off: '关闭',
+    on: '开启',
+    none: '无',
+    minimal: '最小',
+    low: '低',
+    medium: '中',
+    high: '高',
+    xhigh: '极高',
+    max: '最大',
+    ultra: '超高',
+    persistent: '持续',
+  }),
+);
+const modeNames: Record<AgentMode, string> = { auto: '自动', native: '原生会话', background: '后台只读' };
+
+function thinkingLabel(value: string) {
+  return levels.get(value.toLowerCase()) ?? value;
+}
+
+export function thinkingOption(value: string) {
+  const label = thinkingLabel(value);
+  return label === value ? value : label + ' · ' + value;
+}
+
+const statusLabels: Record<JobStatus, string> = {
+  planning: '正在规划',
+  awaiting_approval: '待审批',
+  dispatching: '派发中',
+  running: '执行中',
+  reconnecting: '等待重连',
+  completed: '已完成',
+  denied: '已拒绝',
+  failed: '失败',
+  interrupted: '已中断',
+};
+
+const planStatusLabels: Record<ExecutionPlan['status'], string> = {
+  draft: '草稿',
+  awaiting_approval: '待审批',
+  approved: '已批准',
+  running: '执行中',
+  completed: '已完成',
+  partial_failed: '部分失败',
+  denied: '已拒绝',
+  expired: '已过期',
+  cancelled: '已取消',
+  needs_reconcile: '待对账',
+};
+
+const visibilityLabels: Record<ExternalVisibility, string> = {
+  verified_visible: '原端可见',
+  unverified: '未验证',
+  isolated_verified: '已验证无痕隔离',
+  may_leave_trace: '外部可能留痕',
+  not_applicable: '不适用',
+};
+
+const shortTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
+const logTime = new Intl.DateTimeFormat('zh-CN', { timeStyle: 'medium', hour12: false });
+
+function jobTarget(job: AssistantJob, hosts: HostInfo[]) {
+  if (!job.plan || job.plan.kind === 'reply') return;
+  const hostId = job.plan.hostId;
+  return hosts.find((host) => host.hostId === hostId);
+}
+
+function active(job: AssistantJob) {
+  return ['planning', 'awaiting_approval', 'dispatching', 'running', 'reconnecting'].includes(job.status);
+}
+
+interface AssistantProps {
+  seed?: { goal: string; cwd: string };
+  orcaDraft?: OrcaDraft | null;
+  api?: MultiHarnessApi;
+  hosts: HostInfo[];
+  hub?: HostInfo;
+  hubBaseUrl?: string;
+  jobs: AssistantJob[];
+  approvals: ApprovalRequest[];
+  plans?: ExecutionPlan[];
+  experiments?: ExperimentComparison[];
+  connected: boolean;
+  onSubmit: (input: SubmitJobInput) => Promise<void>;
+  onResolve: (input: ResolveApprovalInput) => Promise<void>;
+  onPlanUpdated?: (plan: ExecutionPlan) => void;
+  onExperimentUpdated?: (exp: ExperimentComparison) => void;
+  onNew: () => void;
+  sessions: SessionSummary[];
+  onNative: (job: AssistantJob, session?: SessionSummary) => void;
+}
+
+interface JobApprovalProps {
+  job: AssistantJob;
+  approval?: ApprovalRequest;
+  target?: HostInfo;
+  connected: boolean;
+  onResolve: AssistantProps['onResolve'];
+}
+
+function JobApproval({ job, approval, target, connected, onResolve }: JobApprovalProps) {
+  const [resolving, setResolving] = useState(false);
+  const [error, setError] = useState('');
+  const plan = job.plan;
+  if (!plan || plan.kind === 'reply') return null;
+
+  const decide = async (decision: 'approve' | 'deny') => {
+    if (!approval || approval.state !== 'pending' || resolving) return;
+    setResolving(true);
+    setError('');
+    try {
+      await onResolve({ approvalId: approval.id, decision });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setResolving(false);
+    }
+  };
+
+  const disabled = !connected || resolving || approval?.state !== 'pending';
+  const channelLabel =
+    plan.kind === 'train-smoke'
+      ? '双学习率/冒烟计算'
+      : plan.mode === 'native'
+        ? '原生 ACP'
+        : '后台只读';
+
+  return (
+    <section className="approval-sheet">
+      <h3>
+        <ShieldCheck size={18} />
+        确认执行
+        <span className="badge accent">{channelLabel}</span>
+        {(approval?.risk === 'high' || (plan.kind === 'agent' && plan.mode === 'native')) && (
+          <span className="badge danger">高风险</span>
+        )}
+      </h3>
+      {approval?.visibilityNotice && (
+        <div className="error-banner" role="note" style={{ marginTop: 8 }}>
+          <AlertTriangle size={15} />
+          <span>{approval.visibilityNotice}</span>
+        </div>
+      )}
+      <dl className="properties">
+        <dt>执行设备</dt>
+        <dd>{target?.name || plan.hostId}{!target?.online && ' · 离线，等待重新连接'}</dd>
+        <dt>助理模型</dt>
+        <dd>{assistantNames[job.assistant]} · {job.model || '客户端默认'}{job.thinking ? ` (${thinkingLabel(job.thinking)})` : ''}</dd>
+        <dt>执行通道</dt>
+        <dd>
+          {plan.kind === 'agent'
+            ? `${assistantNames[plan.harness]} · ${channelLabel}（执行端沿用其设备默认配置）`
+            : 'CPU 训练一轮 · train-smoke'}
+        </dd>
+        <dt>路由原因</dt>
+        <dd>{plan.message || (plan.kind === 'agent' && plan.mode === 'native' ? '涉及项目操作或原生上下文' : '只读分析任务')}</dd>
+        <dt>预计可见性</dt>
+        <dd>
+          <span className="badge">
+            {plan.kind === 'agent' && plan.mode === 'native' ? '原端线程可见' : '平台折叠（外部留痕按来源配置）'}
+          </span>
+        </dd>
+        {plan.kind === 'agent' && plan.mode === 'native' && (
+          <>
+            <dt>项目目录</dt><dd className="mono">{plan.cwd || target?.nativeCwd}</dd>
+            <dt>权限</dt><dd>在目标项目中启动原生 Agent，可能修改文件。工具授权请求会单独显示。</dd>
+          </>
+        )}
+        {plan.kind === 'agent' && <><dt>完整指令</dt><dd className="job-text">{plan.prompt}</dd></>}
+      </dl>
+      {error && <p className="error-banner" role="alert">{error}</p>}
+      <div className="row-gap">
+        <button className="btn primary" disabled={disabled || !target?.online} onClick={() => void decide('approve')}>
+          <Check size={15} />批准执行
+        </button>
+        <button className="btn" disabled={disabled} onClick={() => void decide('deny')}>
+          <X size={15} />拒绝
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function JobReply({ job }: { job: AssistantJob }) {
+  const result = job.result;
+  const message = job.error || job.summary || (job.status === 'denied' ? '已拒绝本次派工。' : job.plan?.message)
+    || statusLabels[job.status];
+  return (
+    <>
+      <div className={'job-text' + (job.error ? ' job-error' : '')}>{message}</div>
+      {job.status === 'completed' && result?.epochs !== undefined && (
+        <div className="results">
+          <h3><CircleCheck size={21} />训练完成</h3>
+          <dl>
+            <dt>训练轮数</dt><dd>{result.epochs}</dd>
+            <dt>初始损失</dt><dd>{result.lossBefore}</dd>
+            <dt>最终损失</dt><dd>{result.lossAfter}</dd>
+            <dt>耗时</dt><dd>{result.elapsedMs} ms</dd>
+          </dl>
+        </div>
+      )}
+      {result?.output && result.output !== message && (
+        <details className="raw-output"><summary>查看执行输出</summary><pre>{result.output}</pre></details>
+      )}
+    </>
+  );
+}
+
+function NativeJobLink({ job, sessions, approvals, onNative }: Pick<AssistantProps, 'sessions' | 'approvals' | 'onNative'> & {
+  job: AssistantJob;
+}) {
+  const plan = job.plan;
+  if (plan?.kind !== 'agent') return null;
+  if (plan.mode !== 'native') {
+    if (job.status !== 'completed' || !job.result) return null;
+    const linked = sessions.find(s => s.native && s.taskId === job.id);
+    if (linked) return <button className="session-link" onClick={() => onNative(job, linked)}>
+      打开原生会话 <ArrowUpRight size={15} />
+    </button>;
+    return <button className="session-link" onClick={() => onNative(job)}>
+      转为原生会话 <ArrowUpRight size={15} />
+    </button>;
+  }
+  const session = sessions.find((s) => s.native && s.hostId === plan.hostId && s.harness === plan.harness &&
+    (job.result?.sessionId ? s.sessionId === job.result.sessionId : s.taskId === job.id));
+  if (!session) return job.result?.sessionId ? <p className="empty-note">当前列表中未找到原生会话，请在执行设备上查看。</p> : null;
+  const pending = approvals.some((a) => a.state === 'pending' && a.sessionId === session.sessionId &&
+    a.address.hostId === session.hostId && a.address.harness === session.harness);
+  return <button className="session-link" onClick={() => onNative(job, session)}>
+    {pending ? '查看原生会话并审批' : '打开原生会话'} <ArrowUpRight size={15} />
+  </button>;
+}
+
+function Inspector({ jobs, job, hosts, onSelect, onClose }: {
+  jobs: AssistantJob[];
+  job?: AssistantJob;
+  hosts: HostInfo[];
+  onSelect: (jobId: string) => void;
+  onClose: () => void;
+}) {
+  const target = job && jobTarget(job, hosts);
+  const platform = job?.result?.platform || target?.platform;
+  const hostName = job?.result?.hostName || target?.name;
+  return (
+    <aside className="inspector" aria-label="任务详情">
+      <header className="pane-title">
+        <h2>任务详情</h2>
+        {job && (
+          <span className={'badge ' + job.status}>
+            {job.status === 'completed' && <Check size={14} />}{statusLabels[job.status]}
+          </span>
+        )}
+        <button className="icon-button compact-only" onClick={onClose} aria-label="关闭详情"><X size={18} /></button>
+      </header>
+      <div className="inspector-body">
+        {job ? (
+          <>
+            {jobs.length > 1 && (
+              <select className="select job-picker" aria-label="查看本次对话的任务"
+                value={job.id} onChange={(e) => onSelect(e.target.value)}>
+                {jobs.map((entry) => (
+                  <option key={entry.id} value={entry.id}>{shortTime.format(new Date(entry.createdAt))} · {entry.goal}</option>
+                ))}
+              </select>
+            )}
+            <dl className="properties">
+              <dt>任务 ID</dt><dd className="job-id" title={job.id}>{job.id}</dd>
+              <dt>助理端</dt><dd>{assistantNames[job.assistant]}</dd>
+              <dt>助理模型</dt><dd>{job.model || '客户端默认'}</dd>
+              <dt>助理 Thinking</dt><dd>{job.thinking ? thinkingOption(job.thinking) : '客户端默认'}</dd>
+              {hostName && <><dt>执行设备</dt><dd>{hostName}</dd></>}
+              {platform && <><dt>环境</dt><dd>{platformLabel(platform)}</dd></>}
+              {job.plan?.kind === 'agent' && <>
+                <dt>执行通道</dt><dd>{assistantNames[job.plan.harness]} · {job.plan.mode === 'native' ? '原生 ACP' : '后台只读'}</dd>
+                <dt>执行端配置</dt><dd>沿用设备默认模型与 Thinking</dd>
+                {job.plan.cwd && <><dt>项目目录</dt><dd className="mono">{job.plan.cwd}</dd></>}
+              </>}
+              {job.result && <>
+                <dt>耗时</dt><dd>{job.result.elapsedMs} ms</dd>
+                <dt>退出码</dt><dd>{job.result.exitCode}</dd>
+              </>}
+            </dl>
+            <h3>执行日志</h3>
+            <ol className={'timeline ' + job.status}>
+              {job.logs.map((log, index) => (
+                <li key={index}>
+                  <time dateTime={log.at}>{logTime.format(new Date(log.at))}</time>
+                  <span>{log.message}</span>
+                </li>
+              ))}
+            </ol>
+          </>
+        ) : (
+          <p className="empty-note">发送任务后，在这里查看执行设备、进度与日志。</p>
+        )}
+      </div>
+    </aside>
+  );
+}
+
+function LossSparkline({ curve, color }: { curve: number[]; color: string }) {
+  if (!curve.length) return <div className="muted" style={{ fontSize: 12 }}>暂无损失曲线点</div>;
+  const w = 220;
+  const h = 54;
+  const min = Math.min(...curve);
+  const max = Math.max(...curve);
+  const span = max - min || 1;
+  const points = curve
+    .map((v, idx) => {
+      const x = curve.length === 1 ? w / 2 : (idx / (curve.length - 1)) * (w - 8) + 4;
+      const y = h - 6 - ((v - min) / span) * (h - 12);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(' ');
+  return (
+    <svg width="100%" viewBox={`0 0 ${w} ${h}`} style={{ background: 'var(--bg-elev)', borderRadius: 6 }}>
+      <polyline fill="none" stroke={color} strokeWidth="2" points={points} />
+    </svg>
+  );
+}
+
+function ExperimentCard({
+  exp,
+  hosts,
+  approvals,
+  api,
+  connected,
+  onResolve,
+  onUpdated,
+}: {
+  exp: ExperimentComparison;
+  hosts: HostInfo[];
+  approvals: ApprovalRequest[];
+  api?: MultiHarnessApi;
+  connected: boolean;
+  onResolve: (input: ResolveApprovalInput) => Promise<void>;
+  onUpdated?: (exp: ExperimentComparison) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const approval = approvals.find((a) => a.id === exp.approvalId);
+  const hostName = hosts.find((h) => h.hostId === exp.spec.hostId)?.name || exp.spec.hostId;
+  const canCancel = exp.status === 'running' || exp.status === 'awaiting_approval';
+
+  const handleCancel = async () => {
+    if (!api || busy) return;
+    setBusy(true);
+    setErr('');
+    try {
+      const next = await api.cancelExperiment(exp.experimentId);
+      onUpdated?.(next);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const renderTrial = (t: LrTrialMetrics, color: string) => (
+    <div key={t.trialIndex} className="card" style={{ padding: 10 }}>
+      <div className="row-gap" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+        <strong>LR #{t.trialIndex + 1}: {t.learningRate}</strong>
+        <span className={'badge ' + (t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'danger' : 'accent')}>
+          {t.status}
+        </span>
+      </div>
+      <LossSparkline curve={t.lossCurve} color={color} />
+      <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
+        轮次 {t.epochsCompleted}/{t.epochsRequested} · 耗时 {t.elapsedMs} ms
+      </div>
+      <div className="mono" style={{ fontSize: 12, marginTop: 2 }}>
+        Loss: {t.initialLoss?.toFixed(4) ?? '—'} → {t.finalLoss?.toFixed(4) ?? '—'}
+        {t.accuracy !== undefined ? ` · Acc ${(t.accuracy * 100).toFixed(1)}%` : ''}
+      </div>
+      {t.checksum && <div className="mono muted" style={{ fontSize: 11 }}>校验 {t.checksum.slice(0, 12)}</div>}
+      {t.error && <div className="job-error" style={{ fontSize: 12 }}>{t.error}</div>}
+    </div>
+  );
+
+  return (
+    <div className="card" style={{ marginBottom: 12 }}>
+      <div className="card-header">
+        <div className="row-gap">
+          <FlaskConical size={16} />
+          <strong>双学习率实验 · {exp.spec.templateId}</strong>
+          <span className="badge">{hostName}</span>
+          <span className="badge">{exp.gpuProbe}</span>
+        </div>
+        <div className="row-gap">
+          <span className={'badge ' + (exp.comparable ? 'ok' : 'warn')}>
+            {exp.comparable ? '可比较' : '不可比较'}
+          </span>
+          {exp.comparable && exp.winnerLr !== undefined && (
+            <span className="badge accent">胜出 LR: {exp.winnerLr}</span>
+          )}
+          <span className={'badge ' + (exp.status === 'completed' ? 'ok' : exp.status === 'failed' ? 'danger' : 'warn')}>
+            {exp.status}
+          </span>
+        </div>
+      </div>
+
+      <div className="muted mono" style={{ fontSize: 12, marginBottom: 8 }}>
+        数据集: {exp.spec.datasetId} · Seed: {exp.spec.seed} · Epochs: {exp.spec.epochs} ·
+        Commit: {exp.spec.codeCommit.slice(0, 8)}{exp.spec.codeDirty ? ' (dirty)' : ''} ·
+        Digest: {exp.spec.inputDigest.slice(0, 10)}
+      </div>
+
+      {!exp.comparable && exp.incomparableReason && (
+        <p className="badge warn" style={{ marginBottom: 8 }}>
+          条件不一致，禁止评胜负：{exp.incomparableReason}
+        </p>
+      )}
+      {exp.summary && <p style={{ margin: '0 0 8px' }}>{exp.summary}</p>}
+      {err && <p className="error-banner">{err}</p>}
+
+      <div className="grid-2">
+        {renderTrial(exp.trials[0], '#4847ec')}
+        {renderTrial(exp.trials[1], '#187842')}
+      </div>
+
+      <div className="row-gap" style={{ marginTop: 10 }}>
+        {exp.status === 'awaiting_approval' && approval?.state === 'pending' && (
+          <>
+            <button
+              type="button"
+              className="btn primary"
+              disabled={!connected || busy}
+              onClick={() => void onResolve({ approvalId: approval.id, decision: 'approve' })}
+            >
+              <Check size={14} />批准运行双学习率实验
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={!connected || busy}
+              onClick={() => void onResolve({ approvalId: approval.id, decision: 'deny' })}
+            >
+              <X size={14} />拒绝
+            </button>
+          </>
+        )}
+        {canCancel && api && (
+          <button type="button" className="btn danger" disabled={busy} onClick={() => void handleCancel()}>
+            <Square size={13} />取消实验
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function PlanCard({
+  plan,
+  hosts,
+  approvals,
+  sessions,
+  api,
+  connected,
+  onResolve,
+  onPlanUpdated,
+}: {
+  plan: ExecutionPlan;
+  hosts: HostInfo[];
+  approvals: ApprovalRequest[];
+  sessions: SessionSummary[];
+  api?: MultiHarnessApi;
+  connected: boolean;
+  onResolve: (input: ResolveApprovalInput) => Promise<void>;
+  onPlanUpdated?: (plan: ExecutionPlan) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [followUps, setFollowUps] = useState<FollowUpNativeProposal[]>([]);
+  const [showWriteback, setShowWriteback] = useState(false);
+  const [selectedStepIds, setSelectedStepIds] = useState<Set<string>>(
+    () => new Set(plan.receipts.filter((r) => r.status === 'completed' && r.output).map((r) => r.stepId)),
+  );
+  const [editedContent, setEditedContent] = useState('');
+  const [wbHostId, setWbHostId] = useState(plan.steps[0]?.hostId ?? hosts[0]?.hostId ?? '');
+  const [wbHarness, setWbHarness] = useState<AssistantKind>(plan.steps[0]?.harness ?? 'codex');
+  const [wbCwd, setWbCwd] = useState(plan.steps[0]?.cwd ?? '');
+  const [wbSessionId, setWbSessionId] = useState(
+    () => plan.receipts.find((r) => r.sessionId)?.sessionId ?? '',
+  );
+  const [wbSentNote, setWbSentNote] = useState('');
+
+  const approval = approvals.find((a) => a.id === plan.approvalId);
+  const hostName = (id: string) => hosts.find((h) => h.hostId === id)?.name || id;
+  const blockedReceipts = plan.receipts.filter((r) => r.status === 'blocked');
+
+  const openWriteback = () => {
+    const completed = plan.receipts.filter((r) => r.status === 'completed' && r.output);
+    const chosen = new Set(completed.map((r) => r.stepId));
+    setSelectedStepIds(chosen);
+    const text = completed
+      .map((r) => {
+        const title = plan.steps.find((s) => s.stepId === r.stepId)?.title || r.stepId;
+        return `### ${title}\n${r.output}`;
+      })
+      .join('\n\n');
+    setEditedContent(text);
+    setShowWriteback(true);
+  };
+
+  const handleCancelPlan = async () => {
+    if (!api || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      const updated = await api.cancelPlan(plan.planId);
+      onPlanUpdated?.(updated);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const loadFollowUps = async () => {
+    if (!api || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      const detail = await api.getPlan(plan.planId);
+      onPlanUpdated?.(detail.plan);
+      setFollowUps(detail.followUps ?? []);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitFollowUpPlan = async (proposal: FollowUpNativeProposal) => {
+    if (!api || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      const created = await api.submitPlan({
+        ...proposal.suggestedInput,
+        requestId: newRequestId(),
+      });
+      onPlanUpdated?.(created);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitWriteback = async () => {
+    if (!api || busy || !editedContent.trim() || !wbCwd.trim()) return;
+    setBusy(true);
+    setError('');
+    setWbSentNote('');
+    try {
+      const res = await api.prepareWriteback(plan.planId, {
+        requestId: newRequestId(),
+        targetHostId: wbHostId,
+        targetHarness: wbHarness,
+        targetCwd: wbCwd.trim(),
+        sessionId: wbSessionId.trim() || undefined,
+        editedContent: editedContent.trim(),
+        selectedStepIds: [...selectedStepIds],
+      });
+      if (res.plan) onPlanUpdated?.(res.plan);
+      setWbSentNote(`已提交写回审批请求 (${res.approval.id.slice(0, 8)})，请在审批中心或上方批准。`);
+      setShowWriteback(false);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="card" style={{ marginBottom: 12 }}>
+      <div className="card-header">
+        <div className="row-gap">
+          <Layers size={16} />
+          <strong>{plan.intent}</strong>
+          <span className="badge mono">v{plan.version} · {plan.digest.slice(0, 10)}</span>
+          {plan.strictNoTrace && <span className="badge ok"><EyeOff size={12} />严格无痕</span>}
+        </div>
+        <span className={'badge ' + (plan.status === 'completed' ? 'ok' : plan.status === 'partial_failed' ? 'danger' : 'accent')}>
+          {planStatusLabels[plan.status]}
+        </span>
+      </div>
+
+      {plan.visibilityNotice && (
+        <div className="error-banner" role="note" style={{ marginBottom: 8 }}>
+          <AlertTriangle size={15} />
+          <span>{plan.visibilityNotice}</span>
+        </div>
+      )}
+
+      <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
+        通道: {plan.chosenMode} · 允许步骤 {plan.allowedStepIds.length}/{plan.steps.length} ·
+        有效期至 {new Date(plan.expiresAt).toLocaleTimeString('zh-CN')}
+      </div>
+
+      {error && <p className="error-banner">{error}</p>}
+      {wbSentNote && <p className="badge ok" style={{ marginBottom: 8 }}>{wbSentNote}</p>}
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        {plan.steps.map((step: PlanStep) => {
+          const receipt = plan.receipts.find((r) => r.stepId === step.stepId);
+          return (
+            <details key={step.stepId} className="card" style={{ padding: '8px 12px' }}>
+              <summary className="row-gap" style={{ justifyContent: 'space-between', listStyle: 'none' }}>
+                <div className="row-gap">
+                  <strong>{step.title}</strong>
+                  <span className="badge">{step.readOnly ? '只读' : '可写'}</span>
+                  <span className="badge">{hostName(step.hostId)}</span>
+                  <span className="badge">{step.harness || step.kind}</span>
+                  <span className="badge">{visibilityLabels[step.estimatedVisibility]}</span>
+                </div>
+                <span className={'badge ' + (receipt?.status === 'completed' ? 'ok' : receipt?.status === 'failed' || receipt?.status === 'blocked' ? 'danger' : 'neutral')}>
+                  {receipt?.status ?? '待批准'}
+                </span>
+              </summary>
+              <div style={{ marginTop: 8, fontSize: 13 }}>
+                <div className="muted">
+                  路由原因: {step.reason} · 模型: {step.model || '沿用执行端默认'}
+                  {step.thinking ? ` (${thinkingLabel(step.thinking)})` : ''}
+                  {step.cwd ? ` · 目录 ${step.cwd}` : ''}
+                </div>
+                {step.inputSlice && (
+                  <pre className="code-block" style={{ marginTop: 6, maxHeight: 120 }}>{step.inputSlice}</pre>
+                )}
+                {receipt?.output && (
+                  <pre className="code-block" style={{ marginTop: 6, maxHeight: 200 }}>{receipt.output}</pre>
+                )}
+                {receipt?.error && (
+                  <p className="error-banner" style={{ marginTop: 6 }}>{receipt.error}</p>
+                )}
+                {receipt?.requestedTool && (
+                  <p className="badge warn" style={{ marginTop: 6 }}>
+                    受阻工具申请：{receipt.requestedTool}
+                  </p>
+                )}
+              </div>
+            </details>
+          );
+        })}
+      </div>
+
+      <div className="row-gap" style={{ marginTop: 10 }}>
+        {plan.status === 'awaiting_approval' && approval?.state === 'pending' && (
+          <>
+            <button
+              type="button"
+              className="btn primary"
+              disabled={!connected || busy}
+              onClick={() => void onResolve({ approvalId: approval.id, decision: 'approve' })}
+            >
+              <Check size={14} />一键批准计划内只读子任务 ({plan.allowedStepIds.length})
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={!connected || busy}
+              onClick={() => void onResolve({ approvalId: approval.id, decision: 'deny' })}
+            >
+              <X size={14} />拒绝
+            </button>
+          </>
+        )}
+        {['awaiting_approval', 'approved', 'running'].includes(plan.status) && api && (
+          <button type="button" className="btn danger" disabled={busy} onClick={() => void handleCancelPlan()}>
+            <Square size={13} />取消计划
+          </button>
+        )}
+        {(blockedReceipts.length > 0 || plan.status === 'partial_failed') && api && (
+          <button type="button" className="btn" disabled={busy} onClick={() => void loadFollowUps()}>
+            查看受阻工具与原生跟进建议
+          </button>
+        )}
+        {plan.receipts.some((r) => r.status === 'completed' && r.output) && api && (
+          <button type="button" className="btn" disabled={busy} onClick={openWriteback}>
+            选择结论并编辑回写…
+          </button>
+        )}
+      </div>
+
+      {followUps.length > 0 && (
+        <div className="card" style={{ marginTop: 10, padding: 10, borderColor: 'var(--warn)' }}>
+          <div className="title-sm" style={{ marginBottom: 6 }}>原生跟进提案（需单独审批）</div>
+          {followUps.map((f) => (
+            <div key={f.stepId} className="row-gap" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+              <span style={{ fontSize: 13 }}>
+                步骤 <code>{f.stepId}</code> 请求工具 <strong>{f.requestedTool}</strong>
+              </span>
+              <button type="button" className="btn primary" disabled={busy} onClick={() => void submitFollowUpPlan(f)}>
+                生成原生跟进计划
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {showWriteback && (
+        <div className="card" style={{ marginTop: 10, padding: 12, borderColor: 'var(--accent)' }}>
+          <div className="title-sm" style={{ marginBottom: 8 }}>编辑结果并提交回写审批</div>
+          <div className="row-gap" style={{ marginBottom: 8 }}>
+            {plan.receipts
+              .filter((r) => r.status === 'completed' && r.output)
+              .map((r) => (
+                <label key={r.stepId} className="row-gap" style={{ fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    checked={selectedStepIds.has(r.stepId)}
+                    onChange={(e) => {
+                      const next = new Set(selectedStepIds);
+                      if (e.target.checked) next.add(r.stepId);
+                      else next.delete(r.stepId);
+                      setSelectedStepIds(next);
+                    }}
+                  />
+                  <span>{plan.steps.find((s) => s.stepId === r.stepId)?.title || r.stepId}</span>
+                </label>
+              ))}
+          </div>
+          <div className="grid-2">
+            <label className="field">目标设备
+              <select className="select" value={wbHostId} onChange={(e) => setWbHostId(e.target.value)}>
+                {hosts.filter((h) => h.mode !== 'hub-only').map((h) => (
+                  <option key={h.hostId} value={h.hostId}>{h.name}</option>
+                ))}
+              </select>
+            </label>
+            <label className="field">目标 Agent
+              <select className="select" value={wbHarness} onChange={(e) => setWbHarness(e.target.value as AssistantKind)}>
+                {(Object.keys(assistantNames) as AssistantKind[]).map((k) => (
+                  <option key={k} value={k}>{assistantNames[k]}</option>
+                ))}
+              </select>
+            </label>
+            <label className="field">目标目录
+              <input className="input mono" value={wbCwd} onChange={(e) => setWbCwd(e.target.value)} />
+            </label>
+            <label className="field">绑定原生会话（可选）
+              <select className="select" value={wbSessionId} onChange={(e) => setWbSessionId(e.target.value)}>
+                <option value="">自动/新建或由审批绑定</option>
+                {sessions.filter((s) => s.native && s.hostId === wbHostId).map((s) => (
+                  <option key={s.sessionId} value={s.sessionId}>{s.title} ({s.sessionId.slice(0, 8)})</option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <label className="field">待写回内容（可编辑）
+            <textarea className="textarea" rows={5} value={editedContent} onChange={(e) => setEditedContent(e.target.value)} />
+          </label>
+          <div className="row-gap">
+            <button type="button" className="btn" onClick={() => setShowWriteback(false)}>取消</button>
+            <button type="button" className="btn primary" disabled={busy || !editedContent.trim() || !wbCwd.trim()}
+              onClick={() => void submitWriteback()}>
+              提交回写审批
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function AssistantView({
+  seed,
+  orcaDraft,
+  api,
+  hosts,
+  hub,
+  hubBaseUrl = '',
+  jobs,
+  approvals,
+  plans = [],
+  experiments = [],
+  connected,
+  onSubmit,
+  onResolve,
+  onPlanUpdated,
+  onExperimentUpdated,
+  onNew,
+  sessions,
+  onNative,
+}: AssistantProps) {
+  const latest = jobs.at(-1);
+  const storageKey = preferenceKey(hubBaseUrl, hub?.hostId);
+  const [prefs, setPrefs] = useState(() => readPreferences(storageKey));
+  // An existing conversation takes precedence over settings from another one.
+  const [choice, setChoice] = useState<Preferences>({});
+  const [mode, setMode] = useState<AgentMode>(seed ? 'native' : latest?.mode ?? 'auto');
+  const [strictNoTrace, setStrictNoTrace] = useState(false);
+  const [cwd, setCwd] = useState(orcaDraft?.cwd ?? seed?.cwd ?? latest?.cwd ?? '');
+
+  const draftStorageKey = useMemo(
+    () => `assistant:${latest?.threadId ?? 'new'}`,
+    [latest?.threadId],
+  );
+  const [draft, setDraft] = useState(() => orcaDraft?.prompt ?? seed?.goal ?? loadDraft(draftStorageKey));
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+  const [inspecting, setInspecting] = useState('');
+  const [showInspector, setShowInspector] = useState(false);
+  const [activePanel, setActivePanel] = useState<'chat' | 'plans' | 'experiments'>('chat');
+
+  // Multi-subtask Plan composer state
+  const onlineHost = hosts.find((h) => h.online && h.mode !== 'hub-only') ?? hosts[0];
+  const [planGoal, setPlanGoal] = useState('');
+  const [subtasks, setSubtasks] = useState<Array<{ title: string; hostId: string; harness: AssistantKind; cwd: string; inputSlice: string }>>([
+    { title: '分析材料 A', hostId: onlineHost?.hostId ?? '', harness: 'codex', cwd: onlineHost?.nativeCwd ?? '', inputSlice: '' },
+    { title: '分析材料 B', hostId: onlineHost?.hostId ?? '', harness: 'codex', cwd: onlineHost?.nativeCwd ?? '', inputSlice: '' },
+  ]);
+
+  // Dual-LR Experiment composer state
+  const trainingHost =
+    hosts.find((h) => h.online && h.mode === 'spoke' && (h.jobs?.includes('dual-lr-mlp') || h.jobs?.includes('train-smoke'))) ??
+    hosts.find((h) => h.online && h.jobs?.includes('train-smoke')) ??
+    onlineHost;
+  const [expHostId, setExpHostId] = useState(trainingHost?.hostId ?? '');
+  const [expCwd, setExpCwd] = useState(trainingHost?.nativeCwd ?? '');
+  const [expDataset, setExpDataset] = useState<'synth-xor-v1' | 'synth-quad-v1'>('synth-xor-v1');
+  const [expLr1, setExpLr1] = useState('0.01');
+  const [expLr2, setExpLr2] = useState('0.05');
+  const [expEpochs, setExpEpochs] = useState('20');
+  const [expSeed, setExpSeed] = useState('42');
+  const [expDevice, setExpDevice] = useState<'cpu' | 'gpu'>('cpu');
+
+  useEffect(() => {
+    if (orcaDraft?.prompt) {
+      setDraft(orcaDraft.prompt);
+      setCwd(orcaDraft.cwd);
+      setMode('native');
+    } else if (seed?.goal) {
+      setDraft(seed.goal);
+      setCwd(seed.cwd);
+      setMode('native');
+    }
+  }, [orcaDraft, seed]);
+
+  const updateDraft = (value: string) => {
+    setDraft(value);
+    saveDraft(draftStorageKey, value);
+  };
+
+  const retry = useRef<SubmitJobInput | null>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const log = useRef<HTMLDivElement>(null);
+  const available = (Object.keys(assistantNames) as AssistantKind[]).filter((id) =>
+    hub?.harnesses.some((h) => h.kind === id && h.available),
+  );
+  const selected = choice.assistant ?? latest?.assistant ?? prefs.assistant ?? available[0];
+  const harness = hub?.harnesses.find(h => h.kind === selected && h.available);
+  const models = harness?.assistantModels ?? [];
+  const lastTurn = jobs.slice().reverse().find(j => j.assistant === selected);
+  const settings = choice[selected] ?? (lastTurn?.model ? lastTurn : prefs[selected]);
+  const preferred = models.find(m => m.isDefault && m.available !== false)
+    ?? models.find(m => m.available !== false) ?? models[0];
+  const model = settings?.model ?? preferred?.id ?? '';
+  const current = models.find(m => m.id === model);
+  const thinking = settings?.thinking ?? current?.defaultThinking ?? '';
+  const offline = current?.available === false;
+  const invalidModel = Boolean(model && !current);
+  const invalidThinking = Boolean(thinking && !current?.thinking.includes(thinking));
+  const supportsThinking = Boolean(current?.thinking.length);
+  const modelName = current?.label || model || '客户端默认';
+  const thinkingName = thinking ? thinkingLabel(thinking) : supportsThinking || !model ? '默认' : '不可选';
+  const warning = !connected || !selected ? ''
+    : !harness ? '此助理当前不可用，请重新选择助理。'
+    : offline ? '当前模型已离线，请等待重新连接或选择其他模型。'
+    : invalidModel ? '上次使用的模型已不可用，请重新选择模型。'
+    : invalidThinking ? '此模型不再支持上次的 Thinking 档位，请重新选择。'
+    : '';
+
+  const choose = (id: AssistantKind, update?: Selection) => {
+    setError('');
+    const changes = update ? { assistant: id, [id]: update } : { assistant: id };
+    setChoice({ ...choice, ...changes });
+    const next = { ...prefs, ...changes };
+    setPrefs(next);
+    if (storageKey) {
+      try { localStorage.setItem(storageKey, JSON.stringify(next)); } catch { /* Memory only. */ }
+    }
+  };
+
+  // A discovery refresh must not silently change what the composer will send.
+  useEffect(() => {
+    if (!selected || choice[selected] || !model) return;
+    setChoice(prev => ({ ...prev, assistant: selected, [selected]: { model, thinking } }));
+  }, [selected, choice, model, thinking]);
+
+  const busy = submitting || Boolean(latest && active(latest));
+  const blocked = !connected || !harness || Boolean(warning) || busy || !draft.trim();
+  const inspected = jobs.find((j) => j.id === inspecting) || latest;
+
+  useEffect(() => {
+    const scroll = log.current;
+    if (scroll) scroll.scrollTop = scroll.scrollHeight;
+  }, [latest?.id, latest?.status]);
+
+  const submit = async () => {
+    if (blocked) return;
+    const goal = draft.trim();
+    const previous = retry.current;
+    const project = mode === 'native' ? cwd.trim() || undefined : undefined;
+    const request = previous && previous.goal === goal && previous.assistant === selected &&
+      previous.model === (model || undefined) && previous.thinking === (thinking || undefined) &&
+      previous.mode === mode && previous.cwd === project
+      ? previous
+      : {
+          goal,
+          assistant: selected,
+          mode,
+          cwd: project,
+          model: model || undefined,
+          thinking: thinking || undefined,
+          requestId: newRequestId(),
+          threadId: latest?.threadId,
+        };
+    retry.current = request;
+    setSubmitting(true);
+    setError('');
+    try {
+      await onSubmit(request);
+      retry.current = null;
+      setDraft('');
+      clearDraft(draftStorageKey);
+      setInspecting('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSubmitMultiPlan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!api || !selected || !planGoal.trim() || submitting) return;
+    setSubmitting(true);
+    setError('');
+    try {
+      const inputPlan: SubmitPlanInput = {
+        requestId: newRequestId(),
+        goal: planGoal.trim(),
+        assistant: selected,
+        model: model || undefined,
+        thinking: thinking || undefined,
+        mode: 'background',
+        strictNoTrace,
+        maxParallelSubtasks: 2,
+        subtasks: subtasks.map((st, idx) => ({
+          stepId: `subtask_${idx + 1}`,
+          title: st.title.trim() || `子任务 ${idx + 1}`,
+          kind: 'background_readonly',
+          hostId: st.hostId || onlineHost?.hostId || '',
+          harness: st.harness,
+          cwd: st.cwd.trim() || undefined,
+          readOnly: true,
+          inputSlice: st.inputSlice.trim() || undefined,
+        })),
+      };
+      const created = await api.submitPlan(inputPlan);
+      onPlanUpdated?.(created);
+      setPlanGoal('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSubmitExperiment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!api || submitting) return;
+    const lr1 = Number(expLr1);
+    const lr2 = Number(expLr2);
+    if (!Number.isFinite(lr1) || !Number.isFinite(lr2) || lr1 <= 0 || lr2 <= 0) {
+      setError('请输入有效的正学习率。');
+      return;
+    }
+    setSubmitting(true);
+    setError('');
+    try {
+      const payload: SubmitExperimentInput = {
+        requestId: newRequestId(),
+        hostId: expHostId,
+        cwd: expCwd.trim(),
+        datasetId: expDataset,
+        seed: Number(expSeed) || 42,
+        epochs: Number(expEpochs) || 20,
+        learningRates: [lr1, lr2],
+        preferDevice: expDevice,
+      };
+      const created = await api.submitExperiment(payload);
+      onExperimentUpdated?.(created);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const suggest = (goal: string) => {
+    updateDraft(goal);
+    input.current?.focus();
+  };
+
+  const expHost = hosts.find((h) => h.hostId === expHostId);
+
+  return (
+    <div
+      className={'assistant-layout' + (showInspector ? ' show-inspector' : '')}
+      onKeyDown={(e) => { if (e.key === 'Escape') setShowInspector(false); }}
+    >
+      <section className="chat">
+        <header className="pane-title">
+          <h1>{navigation.assistant.label}</h1>
+          <div className="session-tabs" style={{ marginRight: 8 }}>
+            <button type="button" aria-pressed={activePanel === 'chat'} onClick={() => setActivePanel('chat')}>
+              对话
+            </button>
+            <button type="button" aria-pressed={activePanel === 'plans'} onClick={() => setActivePanel('plans')}>
+              <Layers size={14} style={{ verticalAlign: -2, marginRight: 4 }} />
+              并行计划 {plans.length > 0 ? `(${plans.length})` : ''}
+            </button>
+            <button type="button" aria-pressed={activePanel === 'experiments'} onClick={() => setActivePanel('experiments')}>
+              <BarChart2 size={14} style={{ verticalAlign: -2, marginRight: 4 }} />
+              双学习率实验 {experiments.length > 0 ? `(${experiments.length})` : ''}
+            </button>
+          </div>
+          <button className="btn new-thread" onClick={() => {
+            onNew();
+            setActivePanel('chat');
+            setDraft('');
+            setMode('auto');
+            setCwd('');
+            setError('');
+            retry.current = null;
+            input.current?.focus();
+          }}>
+            新对话<Plus size={17} />
+          </button>
+          <button className="icon-button compact-only" aria-label="打开任务详情" onClick={() => setShowInspector(true)}>
+            <PanelRight size={18} />
+          </button>
+        </header>
+
+        {activePanel === 'plans' ? (
+          <div className="page-scroll">
+            <div style={{ maxWidth: 860, marginInline: 'auto' }}>
+              {orcaDraft && (
+                <div className="badge accent" style={{ marginBottom: 10 }}>
+                  来自 Orca 草稿：{orcaDraft.title}（已预填，未自动发送）
+                </div>
+              )}
+              {api && (
+                <form className="card" style={{ marginBottom: 14 }} onSubmit={(e) => void handleSubmitMultiPlan(e)}>
+                  <div className="card-header">
+                    <span className="title-sm">新建多子任务只读计划（单次审批后并行执行）</span>
+                    <button
+                      type="button"
+                      className={'btn ' + (strictNoTrace ? 'ok' : '')}
+                      aria-pressed={strictNoTrace}
+                      onClick={() => setStrictNoTrace((v) => !v)}
+                    >
+                      <EyeOff size={14} />严格无痕: {strictNoTrace ? '开启' : '关闭'}
+                    </button>
+                  </div>
+                  <label className="field">总目标
+                    <input className="input" required placeholder="例如：并行分析两组材料并汇总结论"
+                      value={planGoal} onChange={(e) => setPlanGoal(e.target.value)} />
+                  </label>
+                  {subtasks.map((st, idx) => (
+                    <div key={idx} className="card" style={{ padding: 10, marginBottom: 8, background: 'var(--bg-elev)' }}>
+                      <div className="grid-2">
+                        <input className="input" placeholder={`子任务 ${idx + 1} 标题`} value={st.title}
+                          onChange={(e) => setSubtasks(prev => prev.map((x, i) => i === idx ? { ...x, title: e.target.value } : x))} />
+                        <select className="select" value={st.hostId}
+                          onChange={(e) => setSubtasks(prev => prev.map((x, i) => i === idx ? { ...x, hostId: e.target.value } : x))}>
+                          {hosts.filter((h) => h.mode !== 'hub-only').map((h) => (
+                            <option key={h.hostId} value={h.hostId}>{h.name}</option>
+                          ))}
+                        </select>
+                        <select className="select" value={st.harness}
+                          onChange={(e) => setSubtasks(prev => prev.map((x, i) => i === idx ? { ...x, harness: e.target.value as AssistantKind } : x))}>
+                          {(Object.keys(assistantNames) as AssistantKind[]).map((k) => (
+                            <option key={k} value={k}>{assistantNames[k]}</option>
+                          ))}
+                        </select>
+                        <input className="input mono" placeholder="目录（可选）" value={st.cwd}
+                          onChange={(e) => setSubtasks(prev => prev.map((x, i) => i === idx ? { ...x, cwd: e.target.value } : x))} />
+                      </div>
+                      <textarea className="textarea" rows={2} style={{ marginTop: 6 }} placeholder="只读输入材料切片 (inputSlice)"
+                        value={st.inputSlice}
+                        onChange={(e) => setSubtasks(prev => prev.map((x, i) => i === idx ? { ...x, inputSlice: e.target.value } : x))} />
+                    </div>
+                  ))}
+                  {error && <p className="error-banner">{error}</p>}
+                  <div className="row-gap" style={{ justifyContent: 'space-between' }}>
+                    <button type="button" className="btn" onClick={() => setSubtasks(prev => [...prev, {
+                      title: `分析材料 ${prev.length + 1}`,
+                      hostId: onlineHost?.hostId ?? '',
+                      harness: 'codex',
+                      cwd: onlineHost?.nativeCwd ?? '',
+                      inputSlice: '',
+                    }])}>
+                      <Plus size={14} />增加子任务
+                    </button>
+                    <button type="submit" className="btn primary" disabled={submitting || !connected || !planGoal.trim()}>
+                      提交计划预览与审批
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {plans.length === 0 ? (
+                <div className="card" style={{ textAlign: 'center', padding: 24 }}>
+                  <p className="muted" style={{ margin: 0 }}>暂无多子任务执行计划。</p>
+                </div>
+              ) : (
+                plans.map((p) => (
+                  <PlanCard
+                    key={p.planId}
+                    plan={p}
+                    hosts={hosts}
+                    approvals={approvals}
+                    sessions={sessions}
+                    api={api}
+                    connected={connected}
+                    onResolve={onResolve}
+                    onPlanUpdated={onPlanUpdated}
+                  />
+                ))
+              )}
+            </div>
+          </div>
+        ) : activePanel === 'experiments' ? (
+          <div className="page-scroll">
+            <div style={{ maxWidth: 860, marginInline: 'auto' }}>
+              {api && (
+                <form className="card" style={{ marginBottom: 14 }} onSubmit={(e) => void handleSubmitExperiment(e)}>
+                  <div className="card-header">
+                    <span className="title-sm">双学习率对比训练实验 (dual-lr-mlp)</span>
+                    <span className="badge">
+                      GPU 状态：{expHost?.hardware?.gpus?.length ? expHost.hardware.gpus.join('、') : 'CPU 仅可用'}
+                    </span>
+                  </div>
+                  <div className="grid-2">
+                    <label className="field">执行主机
+                      <select className="select" value={expHostId} onChange={(e) => {
+                        setExpHostId(e.target.value);
+                        const h = hosts.find((x) => x.hostId === e.target.value);
+                        if (h?.nativeCwd) setExpCwd(h.nativeCwd);
+                      }}>
+                        {hosts.filter((h) => h.mode !== 'hub-only').map((h) => (
+                          <option key={h.hostId} value={h.hostId}>{h.name} ({h.online ? '在线' : '离线'})</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field">项目目录（用于核对代码提交）
+                      <input className="input mono" required value={expCwd} onChange={(e) => setExpCwd(e.target.value)} />
+                    </label>
+                    <label className="field">合成数据集
+                      <select className="select" value={expDataset} onChange={(e) => setExpDataset(e.target.value as 'synth-xor-v1' | 'synth-quad-v1')}>
+                        <option value="synth-xor-v1">synth-xor-v1</option>
+                        <option value="synth-quad-v1">synth-quad-v1</option>
+                      </select>
+                    </label>
+                    <label className="field">优先设备
+                      <select className="select" value={expDevice} onChange={(e) => setExpDevice(e.target.value as 'cpu' | 'gpu')}>
+                        <option value="cpu">CPU（隔离可复现）</option>
+                        <option value="gpu">GPU（若设备就绪）</option>
+                      </select>
+                    </label>
+                    <label className="field">学习率 A (LR #1)
+                      <input className="input mono" type="number" step="any" value={expLr1} onChange={(e) => setExpLr1(e.target.value)} />
+                    </label>
+                    <label className="field">学习率 B (LR #2)
+                      <input className="input mono" type="number" step="any" value={expLr2} onChange={(e) => setExpLr2(e.target.value)} />
+                    </label>
+                    <label className="field">Epochs
+                      <input className="input mono" type="number" min={1} max={500} value={expEpochs} onChange={(e) => setExpEpochs(e.target.value)} />
+                    </label>
+                    <label className="field">随机种子 (Seed)
+                      <input className="input mono" type="number" value={expSeed} onChange={(e) => setExpSeed(e.target.value)} />
+                    </label>
+                  </div>
+                  {error && <p className="error-banner">{error}</p>}
+                  <button type="submit" className="btn primary" disabled={submitting || !connected || !expCwd.trim()}>
+                    <FlaskConical size={15} />提交双学习率实验审批
+                  </button>
+                </form>
+              )}
+
+              {experiments.length === 0 ? (
+                <div className="card" style={{ textAlign: 'center', padding: 24 }}>
+                  <p className="muted" style={{ margin: 0 }}>暂无双学习率对比实验记录。</p>
+                </div>
+              ) : (
+                experiments.map((exp) => (
+                  <ExperimentCard
+                    key={exp.experimentId}
+                    exp={exp}
+                    hosts={hosts}
+                    approvals={approvals}
+                    api={api}
+                    connected={connected}
+                    onResolve={onResolve}
+                    onUpdated={onExperimentUpdated}
+                  />
+                ))
+              )}
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="chat-scroll" ref={log}>
+              {orcaDraft && (
+                <div className="chat-content" style={{ paddingBottom: 0 }}>
+                  <div className="badge accent">
+                    来自 Orca 草稿：{orcaDraft.title}（已预填到下方输入框，需点击发送才会提交）
+                  </div>
+                </div>
+              )}
+              {!latest ? (
+                <div className="new-chat">
+                  <AssistantIcon className="assistant-avatar" size={42} aria-hidden="true" />
+                  <h2>想让助理做什么？</h2>
+                  {!connected ? <p>正在连接 Hub…</p>
+                    : !selected ? <p>主控机暂无可用助理，请检查设备上的 Agent 配置。</p>
+                    : <div className="suggestions">
+                        <button onClick={() => suggest('查看当前在线的设备和可用的 Agent')}>查看在线设备与 Agent</button>
+                        {trainingHost && (
+                          <button onClick={() => suggest('让 ' + trainingHost.name + ' 跑一轮简单的神经网络训练')}>
+                            让 {trainingHost.name} 跑一轮训练
+                          </button>
+                        )}
+                      </div>
+                  }
+                </div>
+              ) : (
+                <div className="chat-content">
+                  {jobs.map((job) => (
+                    <article className="turn" key={job.id}>
+                      <div className="question">
+                        <div className="job-text">{job.goal}</div>
+                        <time dateTime={job.createdAt}>{shortTime.format(new Date(job.createdAt))}</time>
+                      </div>
+                      <header className="reply-head">
+                        <AgentIcon harness={job.assistant} model={job.model} size={30} />
+                        <strong>{assistantNames[job.assistant]}</strong>
+                        <time dateTime={job.updatedAt}>{shortTime.format(new Date(job.updatedAt))}</time>
+                        {active(job) && job.status !== 'awaiting_approval' && <LoaderCircle className="spin" size={17} />}
+                        {jobs.length > 1 && (
+                          <button className="log-toggle" onClick={() => { setInspecting(job.id); setShowInspector(true); }}>
+                            {statusLabels[job.status]}<PanelRight size={14} />
+                          </button>
+                        )}
+                      </header>
+                      <div className="reply-body" aria-live="polite">
+                        <JobReply job={job} />
+                        <NativeJobLink job={job} sessions={sessions} approvals={approvals} onNative={onNative} />
+                        {job.status === 'awaiting_approval' && (
+                          <JobApproval
+                            job={job}
+                            approval={approvals.find((a) => a.id === job.approvalId)}
+                            target={jobTarget(job, hosts)}
+                            onResolve={onResolve}
+                            connected={connected}
+                          />
+                        )}
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="composer-area">
+              {(warning || error) && <p className="error-banner" role="alert">{warning || error}</p>}
+              <form className="chat-composer" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+                <textarea
+                  ref={input}
+                  aria-label="输入任务或继续提问"
+                  rows={2}
+                  maxLength={16000}
+                  value={draft}
+                  onChange={(e) => updateDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                      e.preventDefault();
+                      void submit();
+                    }
+                  }}
+                  disabled={submitting}
+                  placeholder={busy ? '等待当前任务完成…' : '输入任务或继续提问…'}
+                />
+                {mode === 'native' && (
+                  <label className="composer-project">
+                    <Folder size={15} />
+                    <input
+                      aria-label="原生会话项目目录"
+                      value={cwd}
+                      disabled={submitting}
+                      placeholder="执行机上的项目目录，留空使用默认目录"
+                      onChange={(e) => setCwd(e.target.value)}
+                    />
+                  </label>
+                )}
+                <div className="composer-actions assistant-controls">
+                  <label className="model-select" title="选择主控机上的助理">
+                    {selected && <AgentIcon harness={selected} size={18} />}
+                    <span aria-hidden="true">{assistantNames[selected] || '暂无助理'}</span>
+                    <select
+                      aria-label="助理"
+                      value={selected ?? ''}
+                      disabled={!available.length || submitting}
+                      onChange={(e) => choose(e.target.value as AssistantKind)}
+                    >
+                      {!selected && <option value="">暂无助理</option>}
+                      {selected && !harness && <option value={selected} disabled>{assistantNames[selected]} · 不可用</option>}
+                      {available.map(id => <option key={id} value={id} style={brandStyle(id)}>{assistantNames[id]}</option>)}
+                      {hub?.harnesses.filter(h => h.binaryPath && !h.available && h.kind !== selected &&
+                        Object.hasOwn(assistantNames, h.kind)).map(h => (
+                        <option key={h.kind} value={h.kind} style={brandStyle(h.kind)} disabled title={h.note}>
+                          {assistantNames[h.kind as AssistantKind]} · 未就绪
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown size={14} />
+                  </label>
+                  <label
+                    className="model-select model-choice"
+                    title={model ? model + ' · 自动探测到 ' + models.length + ' 个模型' : '未发现可选模型，使用客户端默认模型'}
+                  >
+                    <small aria-hidden="true">模型</small>
+                    {selected === 'deepseek' && model && <AgentIcon harness={selected} model={model} size={17} />}
+                    <span aria-hidden="true">{modelName}</span>
+                    {offline && <small className="job-error">离线</small>}
+                    <select
+                      aria-label="模型"
+                      value={model}
+                      disabled={submitting || !harness || (!models.length && !model)}
+                      onChange={e => {
+                        const next = models.find(m => m.id === e.target.value);
+                        choose(selected, { model: next?.id || '', thinking: next?.defaultThinking || '' });
+                      }}
+                    >
+                      {(!models.length || !model) && <option value="">客户端默认</option>}
+                      {invalidModel && <option value={model} disabled>{model} · 不可用</option>}
+                      {models.map(m => (
+                        <option key={m.id} value={m.id} disabled={m.available === false}
+                          style={brandStyle(selected, m.id)} title={m.id}>
+                          {m.label || m.id}{m.available === false ? ' · 离线' : ''}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown size={14} />
+                  </label>
+                  <label
+                    className="model-select"
+                    title={supportsThinking
+                      ? '助理思考强度' + (thinking ? ' · ' + thinking : '') : '当前模型未提供可选的思考强度'}
+                  >
+                    <small aria-hidden="true">Thinking</small>
+                    <span aria-hidden="true">{thinkingName}</span>
+                    <select
+                      aria-label="Thinking"
+                      value={thinking}
+                      disabled={submitting || offline || !current || (!supportsThinking && !invalidThinking)}
+                      onChange={e => choose(selected, { model, thinking: e.target.value })}
+                    >
+                      {(!current?.defaultThinking || !thinking) && <option value="">客户端默认</option>}
+                      {invalidThinking && <option value={thinking} disabled>{thinking} · 不可用</option>}
+                      {current?.thinking.map(level => <option key={level} value={level}>{thinkingOption(level)}</option>)}
+                    </select>
+                    <ChevronDown size={14} />
+                  </label>
+                  <label className="model-select" title="选择委派方式">
+                    <Route size={15} aria-hidden="true" />
+                    <span aria-hidden="true">{modeNames[mode]}</span>
+                    <select aria-label="委派方式" value={mode} disabled={submitting}
+                      onChange={(e) => setMode(e.target.value as AgentMode)}>
+                      {Object.entries(modeNames).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+                    </select>
+                    <ChevronDown size={14} />
+                  </label>
+                  <button
+                    type="button"
+                    className={'btn ' + (strictNoTrace ? 'ok' : '')}
+                    style={{ minHeight: 34, padding: '4px 8px', fontSize: 12 }}
+                    aria-pressed={strictNoTrace}
+                    title="严格无痕：仅在已验证无外部历史留痕时允许执行后台任务"
+                    onClick={() => setStrictNoTrace((v) => !v)}
+                  >
+                    <EyeOff size={13} />
+                    <span>严格无痕</span>
+                  </button>
+                  <button className="send" type="submit" disabled={blocked} aria-label="发送任务">
+                    {submitting ? <LoaderCircle className="spin" size={18} /> : <ArrowUp size={21} />}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </>
+        )}
+      </section>
+      {showInspector && <button className="inspector-scrim" aria-label="收起详情" onClick={() => setShowInspector(false)} />}
+      <Inspector jobs={jobs} job={inspected} hosts={hosts} onSelect={setInspecting} onClose={() => setShowInspector(false)} />
+    </div>
+  );
+}

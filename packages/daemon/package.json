@@ -11,8 +11,10 @@
     "test": "tsx --test test/*.test.ts"
   },
   "dependencies": {
+    "@agentclientprotocol/codex-acp": "2.14.0",
     "@multiharness/protocol": "*",
-    "ws": "^8.18.0"
+    "ws": "^8.18.0",
+    "yaml": "2.9.1"
   },
   "devDependencies": {
     "@types/ws": "^8.5.14"

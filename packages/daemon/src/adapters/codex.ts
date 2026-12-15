@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { DetectedHarness, SessionEventPayload } from '@multiharness/protocol';
+import { codexAssistantArgs, codexEnv } from './codexModels.js';
 import {
   readCliVersion,
   resolveExecutable,
@@ -9,12 +10,20 @@ import {
   type HarnessAdapter,
 } from './base.js';
 
+function findCodex() {
+  const candidates = ['codex'];
+  if (process.platform === 'darwin') {
+    candidates.push('/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex');
+  }
+  return resolveExecutable(candidates, 'CODEX_BIN');
+}
+
 export class CodexAdapter implements HarnessAdapter {
   readonly kind = 'codex' as const;
   readonly displayName = 'Codex CLI';
 
   async detect(): Promise<DetectedHarness> {
-    const bin = await resolveExecutable(['codex'], 'CODEX_BIN');
+    const bin = await findCodex();
     if (!bin) {
       return {
         kind: this.kind,
@@ -101,22 +110,28 @@ export class CodexAdapter implements HarnessAdapter {
   }
 
   async runTurn(ctx: AdapterTurnContext): Promise<AdapterTurnResult> {
-    const bin = await resolveExecutable(['codex'], 'CODEX_BIN');
+    const bin = await findCodex();
     if (!bin) {
       throw new Error('Codex CLI 未安装或不在 PATH 中（可通过 CODEX_BIN 指定）。');
     }
 
-    const args: string[] = ['exec'];
+    const args = ['exec', '--json', '--skip-git-repo-check', '-C', ctx.cwd];
+    if (ctx.readOnly) {
+      if (ctx.externalSessionId) throw new Error('后台任务不能接续原生会话。');
+      args.push('--ephemeral', '--ignore-user-config', '--ignore-rules', '--sandbox', 'read-only');
+      for (const feature of ['shell_tool', 'unified_exec', 'apps', 'plugins', 'hooks', 'multi_agent']) {
+        args.push('--disable', feature);
+      }
+      args.push('-c', 'web_search=disabled');
+      args.push(...await codexAssistantArgs(bin, ctx.model, ctx.thinking));
+    }
     if (ctx.externalSessionId) {
       args.push('resume', ctx.externalSessionId);
     }
-    args.push('--json', '--skip-git-repo-check', '-C', ctx.cwd);
-    if (ctx.model) {
+    if (!ctx.readOnly && ctx.model) {
       args.push('-m', ctx.model);
     }
-    if (ctx.useWorktree && !ctx.externalSessionId) {
-      args.push('--worktree');
-    }
+    // SessionManager already allocated the requested worktree and passed it as cwd.
     args.push('-');
 
     let finalText = '';
@@ -126,6 +141,7 @@ export class CodexAdapter implements HarnessAdapter {
     const { exitCode } = await runStreamingJsonCli({
       binPath: bin,
       args,
+      env: codexEnv(),
       stdinText: ctx.prompt,
       cwd: ctx.cwd,
       signal: ctx.signal,
@@ -150,7 +166,8 @@ export class CodexAdapter implements HarnessAdapter {
         const events = this.parseOutputLine(line);
         for (const ev of events) {
           if (ev.type === 'chunk' && ev.role === 'assistant') {
-            finalText += ev.text;
+            // Codex may emit progress messages before the actual final answer.
+            finalText = ctx.readOnly ? ev.text : finalText + ev.text;
           }
           ctx.emit(ev);
         }

@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@lobehub/icons-static-svg": "1.107.0",
     "@multiharness/protocol": "*",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",

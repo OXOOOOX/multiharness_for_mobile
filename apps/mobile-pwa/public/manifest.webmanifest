@@ -1,11 +1,11 @@
 {
-  "name": "MultiHarness HUD",
+  "name": "MultiHarness",
   "short_name": "MultiHarness",
-  "description": "移动端优先的跨电脑、多智能体协作指挥台",
+  "description": "跨电脑、多智能体协作控制台",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#090d16",
-  "theme_color": "#090d16",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
   "icons": [
     {
       "src": "/icon.svg",

@@ -1,4 +1,5 @@
 import type { AgentAddress, HarnessKind } from './identity.js';
+import type { ExternalVisibility, ObservationGranularity, ObservationMode, SourceCapabilityProfile, SourceKind, WriteOwnership } from './capabilities.js';
 
 export type SessionStatus =
   | 'idle'
@@ -17,10 +18,23 @@ export interface HarnessCapability {
   isSimulation?: boolean;
 }
 
+export interface AssistantModel {
+  id: string;
+  label?: string;
+  /** False when the configured local model is not currently served. */
+  available?: boolean;
+  thinking: string[];
+  defaultThinking?: string;
+  isDefault?: boolean;
+}
+
 export interface DetectedHarness {
   kind: HarnessKind;
   displayName: string;
   available: boolean;
+  acp?: boolean;
+  defaultModel?: string;
+  assistantModels?: AssistantModel[];
   binaryPath?: string;
   version?: string;
   note?: string;
@@ -43,8 +57,14 @@ export interface HostInfo {
   online: boolean;
   addresses: string[];
   harnesses: DetectedHarness[];
+  hardware?: { cpu: string; cores: number; memoryBytes: number; gpus: string[] };
+  jobs?: string[];
+  nativeCwd?: string;
+  connection?: 'direct' | 'tunnel';
   harnessRemoteUrl?: string;
   harnessRemoteAgents?: HarnessRemoteAgentSummary[];
+  capabilities?: SourceCapabilityProfile[];
+  protocolVersion?: number;
   lastSeenAt: string;
 }
 
@@ -52,6 +72,8 @@ export interface SessionSummary {
   sessionId: string;
   hostId: string;
   harness: HarnessKind;
+  sourceKind?: SourceKind;
+  accountScope?: string;
   remoteAgentId?: string;
   address: AgentAddress;
   title: string;
@@ -59,6 +81,17 @@ export interface SessionSummary {
   worktreePath?: string;
   branchName?: string;
   externalSessionId?: string;
+  native?: {
+    state: 'managed' | 'readonly' | 'busy' | 'releasing';
+    note?: string;
+    ownership?: WriteOwnership;
+    observationMode?: ObservationMode;
+    granularity?: ObservationGranularity;
+    visibility?: ExternalVisibility;
+    leaseEpoch?: number;
+    lastSuccessAt?: string;
+    lastSourceWriteAt?: string;
+  };
   model?: string;
   status: SessionStatus;
   requireApprovalBeforeApply: boolean;

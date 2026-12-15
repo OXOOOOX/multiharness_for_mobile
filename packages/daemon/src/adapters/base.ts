@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
   ApprovalDecision,
@@ -17,14 +18,18 @@ export interface AdapterTurnContext {
   cwd: string;
   prompt: string;
   model?: string;
+  thinking?: string;
   remoteAgentId?: string;
   externalSessionId?: string;
   useWorktree?: boolean;
   requireApprovalBeforeApply?: boolean;
+  /** Planner and delegated, text-only tasks use their own empty working directory. */
+  readOnly?: boolean;
   signal: AbortSignal;
   emit: (event: SessionEventPayload) => void;
   setExternalSessionId: (externalId: string) => void;
   requestApproval: (req: {
+    signal?: AbortSignal;
     title: string;
     description: string;
     commandOrAction: string;
@@ -52,16 +57,20 @@ export async function resolveExecutable(
   candidates: string[],
   envVarName?: string,
 ): Promise<string | null> {
-  if (envVarName && process.env[envVarName]) {
-    const custom = process.env[envVarName]!.trim();
-    if (custom && fs.existsSync(custom)) {
-      return custom;
-    }
+  const custom = envVarName && process.env[envVarName]?.trim();
+  if (custom) {
+    if (/\.ps1$/i.test(custom)) return null;
+    candidates = [custom];
   }
 
   const isWin = process.platform === 'win32';
   for (const candidate of candidates) {
     try {
+      if (path.isAbsolute(candidate)) {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        if (fs.statSync(candidate).isFile()) return candidate;
+        continue;
+      }
       const locator = isWin ? 'where.exe' : 'which';
       const { stdout } = await execFileAsync(locator, [candidate], {
         timeout: 4000,
@@ -88,15 +97,26 @@ export async function resolveExecutable(
   return null;
 }
 
+function cliCommand(binPath: string, args: string[]) {
+  if (process.platform !== 'win32' || !/\.(cmd|bat)$/i.test(binPath)) {
+    return { file: binPath, args, windowsVerbatimArguments: false };
+  }
+  // cmd /s strips one outer quote pair. Each token needs its own inner quotes
+  // for paths with spaces; reject expansion and embedded quote characters.
+  const tokens = [binPath, ...args];
+  if (tokens.some(value => /["%\r\n\0]/.test(value))) {
+    throw new Error('Windows 命令参数包含不支持的字符。');
+  }
+  const command = tokens.map(value => `"${value}"`).join(' ');
+  return { file: 'cmd.exe', args: ['/d', '/s', '/v:off', '/c', `"${command}"`], windowsVerbatimArguments: true };
+}
+
 export async function readCliVersion(binPath: string, args: string[] = ['--version']): Promise<string | undefined> {
   try {
-    const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath);
-    const { stdout } = isWinCmd
-      ? await execFileAsync('cmd.exe', ['/d', '/s', '/c', binPath, ...args], {
-          timeout: 5000,
-          windowsHide: true,
-        })
-      : await execFileAsync(binPath, args, { timeout: 5000, windowsHide: true });
+    const command = cliCommand(binPath, args);
+    const { stdout } = await execFileAsync(command.file, command.args, {
+      timeout: 5000, windowsHide: true, windowsVerbatimArguments: command.windowsVerbatimArguments,
+    });
     const firstLine = stdout.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
     return firstLine;
   } catch {
@@ -108,21 +128,17 @@ export function spawnCliProcess(
   binPath: string,
   args: string[],
   cwd: string,
+  env: NodeJS.ProcessEnv = process.env,
+  detached = false,
 ): ChildProcess {
-  const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath);
-  if (isWinCmd) {
-    return spawn('cmd.exe', ['/d', '/s', '/c', binPath, ...args], {
-      cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-      env: process.env,
-    });
-  }
-  return spawn(binPath, args, {
+  const command = cliCommand(binPath, args);
+  return spawn(command.file, command.args, {
     cwd,
+    detached,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
-    env: process.env,
+    windowsVerbatimArguments: command.windowsVerbatimArguments,
+    env,
   });
 }
 
@@ -132,11 +148,13 @@ export async function runStreamingJsonCli(options: {
   stdinText: string;
   cwd: string;
   signal: AbortSignal;
+  env?: NodeJS.ProcessEnv;
   onLine: (line: string) => void;
   onStderr?: (text: string) => void;
 }): Promise<{ exitCode: number | null }> {
   return new Promise((resolve, reject) => {
-    const child = spawnCliProcess(options.binPath, options.args, options.cwd);
+    options.signal.throwIfAborted();
+    const child = spawnCliProcess(options.binPath, options.args, options.cwd, options.env);
     let stdoutBuffer = '';
     let settled = false;
 
@@ -145,9 +163,18 @@ export async function runStreamingJsonCli(options: {
     };
 
     const onAbort = () => {
-      if (!child.killed) {
-        child.kill('SIGTERM');
+      if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
+      if (process.platform === 'win32') {
+        // Stopping only the .cmd wrapper leaves the worker and its pipes alive.
+        execFile('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, err => {
+          if (err) child.kill();
+        });
+        return;
       }
+      child.kill('SIGTERM');
+      setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      }, 3000).unref();
     };
 
     if (options.signal.aborted) {
@@ -156,8 +183,8 @@ export async function runStreamingJsonCli(options: {
       options.signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutBuffer += chunk.toString('utf8');
+    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+      stdoutBuffer += chunk;
       let nlIndex = stdoutBuffer.indexOf('\n');
       while (nlIndex !== -1) {
         const line = stdoutBuffer.slice(0, nlIndex).replace(/\r$/, '');
@@ -194,8 +221,16 @@ export async function runStreamingJsonCli(options: {
     });
 
     if (child.stdin) {
-      child.stdin.write(options.stdinText);
-      child.stdin.end();
+      child.stdin.on('error', (err: NodeJS.ErrnoException) => {
+        // A CLI may reject its arguments and exit before reading the prompt.
+        if (err.code !== 'EPIPE' && !settled) {
+          settled = true;
+          cleanupAbort();
+          onAbort();
+          reject(err);
+        }
+      });
+      child.stdin.end(options.stdinText);
     }
   });
 }

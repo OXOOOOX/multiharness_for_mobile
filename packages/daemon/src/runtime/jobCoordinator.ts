@@ -1,0 +1,328 @@
+import crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import type {
+  AssistantJob, AssistantPlan, HostInfo, JobDispatch, JobExecution, JobStatus, SubmitJobInput,
+} from '@multiharness/protocol';
+import type { ApprovalGate } from './approvalGate.js';
+import type { SqliteStore } from '../store/sqliteStore.js';
+import { checkAssistant, isProjectPath, planAssistant } from './assistant.js';
+
+interface CoordinatorDeps {
+  hubHostId: string;
+  store: SqliteStore;
+  approvals: ApprovalGate;
+  hosts: () => HostInfo[];
+  publish: (job: AssistantJob) => void;
+  dispatch: (job: AssistantJob, queryOnly: boolean) => Promise<JobExecution | undefined>;
+  plan?: typeof planAssistant;
+}
+
+const executing = new Set<JobStatus>(['dispatching', 'running', 'reconnecting']);
+const terminal = new Set<JobStatus>(['completed', 'denied', 'failed', 'interrupted']);
+const DEFAULT_APPROVAL_TTL_MS = 30 * 60_000;
+const now = () => new Date().toISOString();
+
+function canonicalValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) out[key] = canonicalValue(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+function computePlanDigest(plan: AssistantPlan): string {
+  return crypto.createHash('sha256').update(JSON.stringify(canonicalValue(plan))).digest('hex');
+}
+
+// Only a user or the chosen computer can supply the project directory. Bind
+// this before approval so reconnects always use the same host, mode and path.
+function bindPlan(job: AssistantJob, proposal: JobDispatch['plan'], target: HostInfo): JobDispatch['plan'] {
+  if (proposal.kind === 'train-smoke') {
+    if (job.mode === 'native') throw new Error('原生会话不能自动改派为后台训练任务。');
+    return proposal;
+  }
+  const mode = job.mode === 'native' || job.mode === 'background'
+    ? job.mode : proposal.mode ?? 'background';
+  if (proposal.mode && proposal.mode !== mode) throw new Error('助理计划与指定的执行模式不一致，请重新提交。');
+  const agent = target.harnesses.find(h => h.kind === proposal.harness && h.available);
+  if (!agent || (mode === 'native' && !agent.acp)) throw new Error('所选设备不支持该 Agent 或执行模式。');
+  if (mode === 'background') return { ...proposal, mode };
+  const cwd = job.cwd ?? target.nativeCwd;
+  if (!isProjectPath(cwd, target.platform)) throw new Error('请为原生会话指定执行设备上的绝对项目路径。');
+  return { ...proposal, mode, cwd };
+}
+
+export class JobCoordinator {
+  private readonly shutdown = new AbortController();
+  private readonly pending = new Set<Promise<void>>();
+  private readonly syncing = new Set<string>();
+
+  constructor(private readonly deps: CoordinatorDeps) {}
+
+  recover(): void {
+    for (const job of this.deps.store.listJobs()) {
+      if (job.status === 'planning' || job.status === 'awaiting_approval') {
+        const approval = job.approvalId ? this.deps.store.getApproval(job.approvalId) : null;
+        if (approval && approval.state === 'pending') {
+          this.deps.store.upsertApproval({ ...approval, state: 'expired', resolvedAt: now() });
+        }
+        if (approval?.state === 'denied') {
+          this.update(job, 'denied', '任务已拒绝，不可继续执行。');
+        } else {
+          this.fail(job, '主控已重启，原计划中断，请重新提交。', 'interrupted');
+        }
+      } else if (executing.has(job.status)) {
+        this.update(job, 'reconnecting', '主控已重启，核对执行记录。');
+        if (job.plan?.kind !== 'reply' && job.plan?.hostId === this.deps.hubHostId) {
+          this.sync(job, true);
+        }
+      }
+    }
+  }
+
+  submit(input: SubmitJobInput): AssistantJob {
+    const { assistant, requestId, threadId, model, thinking, mode = 'auto' } = input;
+    const goal = typeof input.goal === 'string' ? input.goal.trim() : '';
+    if (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId) ||
+        !goal || goal.length > 16000 || !['codex', 'deepseek', 'gemini'].includes(assistant)) {
+      throw new Error('请提供有效的请求 ID、助理和任务内容。');
+    }
+    if (!['auto', 'native', 'background'].includes(mode)) throw new Error('无效的执行模式。');
+    if (input.cwd !== undefined && (typeof input.cwd !== 'string' || input.cwd.length > 4096 ||
+        /[\x00-\x1f]/.test(input.cwd))) throw new Error('无效的执行目录。');
+    const cwd = input.cwd?.trim() || undefined;
+    if (mode === 'background' && cwd) throw new Error('后台任务使用独立临时目录。');
+    const id = 'job_' + requestId;
+    const existing = this.deps.store.getJob(id);
+    if (existing) {
+      if (existing.goal !== goal || existing.assistant !== assistant || existing.threadId !== (threadId ?? id) ||
+          existing.model !== model || existing.thinking !== thinking ||
+          (existing.mode ?? 'auto') !== mode || existing.cwd !== cwd) {
+        throw new Error('请求 ID 已用于另一条消息。');
+      }
+      return existing;
+    }
+    if (threadId !== undefined && (typeof threadId !== 'string' || this.deps.store.getJob(threadId)?.threadId !== threadId)) {
+      throw new Error('未找到指定对话。');
+    }
+    const hosts = this.deps.hosts();
+    checkAssistant(input, hosts, this.deps.hubHostId);
+    const history = threadId ? this.deps.store.listJobs(threadId).reverse().map(previous =>
+      JSON.stringify({ goal: previous.goal, status: previous.status, summary: previous.summary?.slice(0, 2000) })
+    ) : [];
+    const job: AssistantJob = {
+      id, requestId, goal, assistant, model, thinking, mode, cwd, threadId: threadId ?? id, status: 'planning',
+      logs: [], createdAt: now(), updatedAt: now(),
+    };
+    this.update(job, 'planning', '助理正在分析请求和可用设备。');
+    this.track(this.prepare(job, hosts, history).catch(error => {
+      if (this.shutdown.signal.aborted) {
+        this.fail(job, '主控已停止，任务中断。', 'interrupted');
+      } else {
+        const approval = job.approvalId ? this.deps.store.getApproval(job.approvalId) : null;
+        if (approval?.state === 'expired') {
+          this.fail(job, '审批已过期，原计划中断，请重新提交。', 'interrupted');
+        } else {
+          this.fail(job, error instanceof Error ? error.message : String(error));
+        }
+      }
+    }));
+    return job;
+  }
+
+  private async prepare(job: AssistantJob, hosts: HostInfo[], history: string[]): Promise<void> {
+    const signal = this.shutdown.signal;
+    const proposal = await (this.deps.plan ?? planAssistant)({
+      goal: job.goal, assistant: job.assistant, mode: job.mode, hosts, history, signal,
+      model: job.model, thinking: job.thinking,
+    });
+    signal.throwIfAborted();
+    if (proposal.kind === 'reply') {
+      job.plan = proposal;
+      job.summary = proposal.message;
+      this.update(job, 'completed', '助理已回复。');
+      return;
+    }
+
+    const target = this.deps.hosts().find(host => host.hostId === proposal.hostId && host.online);
+    if (!target) throw new Error('目标设备当前不在线。');
+    const plan = bindPlan(job, proposal, target);
+    job.plan = plan;
+    const planDigest = computePlanDigest(plan);
+    const expiresAt = new Date(Date.now() + DEFAULT_APPROVAL_TTL_MS).toISOString();
+    const native = plan.kind === 'agent' && plan.mode === 'native';
+    const action = plan.kind === 'train-smoke'
+      ? 'train-smoke · CPU 训练 1 轮'
+      : native ? plan.harness + ' · 原生会话（ACP） · ' + plan.cwd : plan.harness + ' · 后台只读任务';
+    const { approval, promise } = this.deps.approvals.request({
+      sessionId: job.id,
+      address: { hostId: this.deps.hubHostId, harness: job.assistant, sessionId: job.id },
+      title: '派发至 ' + target.name,
+      description: plan.kind === 'agent' ? plan.prompt : plan.message,
+      commandOrAction: action + ' @ ' + target.name + ' (' + target.hostId + ')',
+      risk: native ? 'high' : 'low',
+      planDigest,
+      expiresAt,
+      scopeKind: native ? 'write' : 'readonly_plan',
+      boundMeta: { jobId: job.id, hostId: plan.hostId },
+      signal,
+    });
+    job.approvalId = approval.id;
+    this.update(job, 'awaiting_approval', '等待确认 · ' + action + ' → ' + target.name);
+    const { decision } = await promise;
+    if (decision === 'deny') {
+      this.update(job, 'denied', '已拒绝派工。');
+      return;
+    }
+    signal.throwIfAborted();
+    this.deps.approvals.verifyValidApproval(approval.id, planDigest);
+    const transitioned = this.deps.store.withTransaction(() => {
+      const current = this.deps.store.getJob(job.id);
+      if (current && terminal.has(current.status)) {
+        return false;
+      }
+      this.persistUpdate(job, 'dispatching', '已批准，正在派发至 ' + target.name + '。');
+      return true;
+    });
+    if (!transitioned) return;
+    this.deps.publish(job);
+    this.sync(job, false);
+  }
+
+  private track(task: Promise<void>): void {
+    this.pending.add(task);
+    void task.finally(() => this.pending.delete(task));
+  }
+
+  hostChanged(hostId: string, online: boolean): void {
+    for (const job of this.deps.store.inFlightJobs()) {
+      if (!executing.has(job.status) || job.plan?.kind === 'reply' || job.plan?.hostId !== hostId) continue;
+      if (!online && job.status !== 'reconnecting') {
+        this.update(job, 'reconnecting', '执行设备离线，等待恢复连接。');
+      } else if (online && job.status === 'reconnecting') {
+        this.sync(job, true);
+      }
+    }
+  }
+
+  private sync(job: AssistantJob, queryOnly: boolean): void {
+    if (this.syncing.has(job.id) || this.shutdown.signal.aborted) return;
+    this.syncing.add(job.id);
+    const request = this.deps.dispatch(job, queryOnly).then(execution => {
+      if (execution) {
+        this.accept(execution.plan.hostId, execution);
+      } else {
+        const current = this.deps.store.getJob(job.id);
+        if (current && executing.has(current.status)) {
+          this.fail(current, '执行端没有该任务的启动记录，请确认后重新提交。', 'interrupted');
+        }
+      }
+    }).catch(error => {
+      const current = this.deps.store.getJob(job.id);
+      if (!current || !executing.has(current.status)) return;
+      if (error instanceof RejectedDispatch) {
+        this.fail(current, error.message);
+      } else if (current.status !== 'reconnecting') {
+        this.update(current, 'reconnecting', '等待执行设备重新连接并确认任务状态。');
+      }
+    }).finally(() => this.syncing.delete(job.id));
+    this.track(request);
+  }
+
+  accept(hostId: string, execution: JobExecution): void {
+    let publishedJob: AssistantJob | undefined;
+    this.deps.store.withTransaction(() => {
+      const job = this.deps.store.getJob(execution.id);
+      if (!job || terminal.has(job.status) || !executing.has(job.status) || job.plan?.kind === 'reply' ||
+          job.plan?.hostId !== hostId || !isDeepStrictEqual(job.plan, execution.plan)) {
+        return;
+      }
+      if (job.approvalId) {
+        const approval = this.deps.store.getApproval(job.approvalId);
+        if (!approval || approval.state !== 'approved' ||
+            (approval.planDigest && approval.planDigest !== computePlanDigest(job.plan))) {
+          return;
+        }
+      }
+
+      if (execution.status === 'running') {
+        if (job.status !== 'running') {
+          this.persistUpdate(job, 'running', '执行设备已启动任务。');
+          publishedJob = job;
+        }
+        return;
+      }
+      if (execution.status === 'interrupted' || execution.status === 'failed') {
+        job.error = (execution.error || '任务执行失败。').slice(0, 2000);
+        this.persistUpdate(job, execution.status, job.error);
+        publishedJob = job;
+        return;
+      }
+
+      const result = execution.result;
+      if (execution.status !== 'completed' || !result || result.hostId !== hostId ||
+          result.exitCode !== 0 || !Number.isFinite(result.elapsedMs) ||
+          !this.validResult(job.id, execution.plan, result)) {
+        job.error = '执行端返回的结果与任务不匹配。';
+        this.persistUpdate(job, 'failed', job.error);
+        publishedJob = job;
+        return;
+      }
+      job.result = result;
+      job.summary = execution.plan.kind === 'train-smoke'
+        ? `${result.hostName} 已完成 1 轮 CPU 训练。均方误差从 ${result.lossBefore} 变为 ${result.lossAfter}，耗时 ${result.elapsedMs} ms。`
+        : result.output;
+      this.persistUpdate(job, 'completed', result.hostName + ' 已返回执行结果。');
+      publishedJob = job;
+    });
+    if (publishedJob) this.deps.publish(publishedJob);
+  }
+
+  private validResult(jobId: string, plan: AssistantPlan, result: NonNullable<JobExecution['result']>): boolean {
+    if (plan.kind === 'train-smoke') {
+      return !result.sessionId && result.epochs === 1 && Number.isFinite(result.lossBefore) && Number.isFinite(result.lossAfter);
+    }
+    if (plan.kind !== 'agent' || typeof result.output !== 'string' || !result.output.trim()) return false;
+    if (plan.mode !== 'native') return result.sessionId === undefined;
+    if (!result.sessionId || typeof result.sessionId !== 'string') return false;
+    const session = this.deps.store.getSession(result.sessionId);
+    return Boolean(session?.native && session.hostId === plan.hostId && session.harness === plan.harness &&
+      session.taskId === jobId && session.sessionId === result.sessionId);
+  }
+
+  private fail(job: AssistantJob, description: string, status: 'failed' | 'interrupted' = 'failed'): void {
+    job.error = description.slice(0, 2000);
+    this.update(job, status, job.error);
+  }
+
+  private persistUpdate(job: AssistantJob, status: JobStatus, message: string): void {
+    job.updatedAt = now();
+    job.status = status;
+    job.logs.push({ at: job.updatedAt, message });
+    this.deps.store.saveJob(job);
+  }
+
+  private update(job: AssistantJob, status: JobStatus, message: string): void {
+    const persisted = this.deps.store.withTransaction(() => {
+      const existing = this.deps.store.getJob(job.id);
+      if (existing && terminal.has(existing.status)) {
+        return false;
+      }
+      this.persistUpdate(job, status, message);
+      return true;
+    });
+    if (persisted) this.deps.publish(job);
+  }
+
+  async close(): Promise<void> {
+    this.shutdown.abort();
+    await Promise.allSettled(this.pending);
+  }
+}
+
+export class RejectedDispatch extends Error {}

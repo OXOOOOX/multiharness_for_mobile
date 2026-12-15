@@ -24,8 +24,8 @@ interface CollabViewProps {
 }
 
 function formatEndpointLabel(ep: MailboxEndpoint): string {
-  if (ep === 'human') return 'Human (Mobile)';
-  if (ep === 'broadcast') return 'Broadcast (All)';
+  if (ep === 'human') return '控制台';
+  if (ep === 'broadcast') return '全部会话';
   return formatAddress(ep);
 }
 
@@ -50,10 +50,13 @@ export function CollabView({
   const [coderHarness, setCoderHarness] = useState<HarnessKind>('simulator');
   const [reviewerHost, setReviewerHost] = useState(defaultHostA);
   const [reviewerHarness, setReviewerHarness] = useState<HarnessKind>('simulator');
+  const [plannerCwd, setPlannerCwd] = useState('');
+  const [coderCwd, setCoderCwd] = useState('');
+  const [reviewerCwd, setReviewerCwd] = useState('');
   const [requireHandoffApproval, setRequireHandoffApproval] = useState(true);
   const [launching, setLaunching] = useState(false);
 
-  const [targetSessionId, setTargetSessionId] = useState<string>('broadcast');
+  const [targetAddress, setTargetAddress] = useState('');
   const [msgTopic, setMsgTopic] = useState('跨机上下文补充');
   const [msgPayload, setMsgPayload] = useState('');
   const [attachName, setAttachName] = useState('');
@@ -73,9 +76,9 @@ export function CollabView({
         goal,
         useWorktree: false,
         requireHandoffApproval,
-        planner: { hostId: hA, harness: isDemo ? 'simulator' : plannerHarness },
-        coder: { hostId: hB, harness: isDemo ? 'simulator' : coderHarness },
-        reviewer: { hostId: hC, harness: isDemo ? 'simulator' : reviewerHarness },
+        planner: { hostId: hA, harness: isDemo ? 'simulator' : plannerHarness, cwd: plannerCwd.trim() || undefined },
+        coder: { hostId: hB, harness: isDemo ? 'simulator' : coderHarness, cwd: coderCwd.trim() || undefined },
+        reviewer: { hostId: hC, harness: isDemo ? 'simulator' : reviewerHarness, cwd: reviewerCwd.trim() || undefined },
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -89,8 +92,9 @@ export function CollabView({
     if (!msgPayload.trim()) return;
     setError(null);
     try {
-      const targetSession = sessions.find((s) => s.sessionId === targetSessionId);
-      const to: MailboxEndpoint = targetSession ? targetSession.address : 'broadcast';
+      const to = targetAddress === 'broadcast' ? 'broadcast'
+        : sessions.find((s) => formatAddress(s.address) === targetAddress)?.address;
+      if (!to) throw new Error('请选择有效的投递目标。');
       const artifacts =
         attachName.trim() && attachContent.trim()
           ? [
@@ -155,7 +159,7 @@ export function CollabView({
         <div className="grid-2" style={{ marginBottom: 10 }}>
           <div className="field" style={{ marginBottom: 0 }}>
             <label>1. Planner 主机 & 工具</label>
-            <select className="select" value={plannerHost || defaultHostA} onChange={(e) => setPlannerHost(e.target.value)} style={{ marginBottom: 6 }}>
+            <select className="select" value={plannerHost || defaultHostA} onChange={(e) => { setPlannerHost(e.target.value); setPlannerCwd(''); }} style={{ marginBottom: 6 }}>
               {runnableHosts.map((h) => (
                 <option key={h.hostId} value={h.hostId}>{h.name}</option>
               ))}
@@ -165,11 +169,13 @@ export function CollabView({
                 <option key={k} value={k}>{HARNESS_LABELS[k]}</option>
               ))}
             </select>
+            <input className="input" aria-label="规划主机的工作目录" placeholder="主机默认目录"
+              value={plannerCwd} onChange={(e) => setPlannerCwd(e.target.value)} />
           </div>
 
           <div className="field" style={{ marginBottom: 0 }}>
             <label>2. Coder 主机 & 工具</label>
-            <select className="select" value={coderHost || defaultHostB} onChange={(e) => setCoderHost(e.target.value)} style={{ marginBottom: 6 }}>
+            <select className="select" value={coderHost || defaultHostB} onChange={(e) => { setCoderHost(e.target.value); setCoderCwd(''); }} style={{ marginBottom: 6 }}>
               {runnableHosts.map((h) => (
                 <option key={h.hostId} value={h.hostId}>{h.name}</option>
               ))}
@@ -179,11 +185,13 @@ export function CollabView({
                 <option key={k} value={k}>{HARNESS_LABELS[k]}</option>
               ))}
             </select>
+            <input className="input" aria-label="开发主机的工作目录" placeholder="主机默认目录"
+              value={coderCwd} onChange={(e) => setCoderCwd(e.target.value)} />
           </div>
 
           <div className="field" style={{ marginBottom: 0 }}>
             <label>3. Reviewer 主机 & 工具</label>
-            <select className="select" value={reviewerHost || defaultHostA} onChange={(e) => setReviewerHost(e.target.value)} style={{ marginBottom: 6 }}>
+            <select className="select" value={reviewerHost || defaultHostA} onChange={(e) => { setReviewerHost(e.target.value); setReviewerCwd(''); }} style={{ marginBottom: 6 }}>
               {runnableHosts.map((h) => (
                 <option key={h.hostId} value={h.hostId}>{h.name}</option>
               ))}
@@ -193,6 +201,8 @@ export function CollabView({
                 <option key={k} value={k}>{HARNESS_LABELS[k]}</option>
               ))}
             </select>
+            <input className="input" aria-label="审查主机的工作目录" placeholder="主机默认目录"
+              value={reviewerCwd} onChange={(e) => setReviewerCwd(e.target.value)} />
           </div>
         </div>
 
@@ -203,7 +213,7 @@ export function CollabView({
               checked={requireHandoffApproval}
               onChange={(e) => setRequireHandoffApproval(e.target.checked)}
             />
-            <span>阶段交接时手机端人工审批</span>
+            <span>阶段交接时人工审批</span>
           </label>
           <button
             className="btn primary"
@@ -212,7 +222,7 @@ export function CollabView({
             onClick={() => void handleLaunch(false)}
           >
             <Play size={15} />
-            <span>{launching ? '启动中...' : '启动三机协同'}</span>
+            <span>{launching ? '启动中…' : '启动协同'}</span>
           </button>
         </div>
       </div>
@@ -255,10 +265,11 @@ export function CollabView({
           <div className="grid-2">
             <div className="field">
               <label>投递目标</label>
-              <select className="select" value={targetSessionId} onChange={(e) => setTargetSessionId(e.target.value)}>
+              <select className="select" required value={targetAddress} onChange={(e) => setTargetAddress(e.target.value)}>
+                <option value="" disabled>选择目标会话</option>
                 <option value="broadcast">广播至全部活跃会话</option>
                 {sessions.map((s) => (
-                  <option key={s.sessionId} value={s.sessionId}>
+                  <option key={formatAddress(s.address)} value={formatAddress(s.address)}>
                     {s.title} ({formatAddress(s.address)})
                   </option>
                 ))}
@@ -307,7 +318,7 @@ export function CollabView({
             />
           </details>
 
-          <button className="btn primary" type="submit" disabled={!msgPayload.trim()}>
+          <button className="btn primary" type="submit" disabled={!targetAddress || !msgPayload.trim()}>
             <Send size={14} />
             <span>投递 Mailbox</span>
           </button>
@@ -329,7 +340,7 @@ export function CollabView({
               {m.artifacts && m.artifacts.length > 0 && (
                 <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
                   {m.artifacts.map((art) => (
-                    <details key={art.id} style={{ background: '#060911', padding: 8, borderRadius: 8, border: '1px solid var(--border)' }}>
+                    <details key={art.id} style={{ background: 'var(--bg)', padding: 8, borderRadius: 8, border: '1px solid var(--border)' }}>
                       <summary className="row-gap" style={{ cursor: 'pointer', fontSize: 12 }}>
                         <FileText size={13} color="#38bdf8" />
                         <span className="mono">{art.name}</span>

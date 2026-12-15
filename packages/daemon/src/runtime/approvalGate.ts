@@ -41,7 +41,22 @@ export class ApprovalGate {
     risk: ApprovalRisk;
     diffPreview?: string;
     signal?: AbortSignal;
+    planDigest?: string;
+    planVersion?: number;
+    expiresAt?: string;
+    scopeKind?: ApprovalRequest['scopeKind'];
+    targetCommit?: string;
+    targetWorktreeInstance?: string;
+    visibilityNotice?: string;
+    boundMeta?: Record<string, string>;
   }): { approval: ApprovalRequest; promise: Promise<{ decision: ApprovalDecision; note?: string }> } {
+    input.signal?.throwIfAborted();
+    if (input.sessionId !== input.address.sessionId) {
+      throw new Error('Approval session address mismatch');
+    }
+    if (input.expiresAt !== undefined && !Number.isFinite(Date.parse(input.expiresAt))) {
+      throw new Error('Invalid approval expiresAt');
+    }
     const approval: ApprovalRequest = {
       id: `apr_${crypto.randomUUID().slice(0, 12)}`,
       sessionId: input.sessionId,
@@ -53,6 +68,14 @@ export class ApprovalGate {
       diffPreview: input.diffPreview,
       state: 'pending',
       createdAt: new Date().toISOString(),
+      planDigest: input.planDigest,
+      planVersion: input.planVersion,
+      expiresAt: input.expiresAt,
+      scopeKind: input.scopeKind,
+      targetCommit: input.targetCommit,
+      targetWorktreeInstance: input.targetWorktreeInstance,
+      visibilityNotice: input.visibilityNotice,
+      boundMeta: input.boundMeta,
     };
 
     const promise = new Promise<{ decision: ApprovalDecision; note?: string }>((resolve, reject) => {
@@ -63,25 +86,10 @@ export class ApprovalGate {
       };
 
       const onAbort = () => {
-        const entry = this.pending.get(approval.id);
-        if (!entry) return;
-        this.pending.delete(approval.id);
-        const expired: ApprovalRequest = {
-          ...entry.request,
-          state: 'expired',
-          resolvedAt: new Date().toISOString(),
-        };
-        this.emit(expired);
-        reject(new Error('Session aborted while awaiting approval'));
+        this.expire(approval, 'Session aborted while awaiting approval');
       };
 
-      if (input.signal) {
-        if (input.signal.aborted) {
-          onAbort();
-          return;
-        }
-        input.signal.addEventListener('abort', onAbort, { once: true });
-      }
+      input.signal?.addEventListener('abort', onAbort, { once: true });
 
       this.pending.set(approval.id, {
         request: approval,
@@ -105,12 +113,30 @@ export class ApprovalGate {
   }
 
   resolve(input: ResolveApprovalInput): ApprovalRequest {
-    const existing = this.pending.get(input.approvalId)?.request ?? this.store.getApproval(input.approvalId);
+    if (!['approve', 'approve_with_note', 'deny'].includes(input.decision)) {
+      throw new Error('Invalid approval decision');
+    }
+    const entry = this.pending.get(input.approvalId);
+    const existing = entry?.request ?? this.store.getApproval(input.approvalId);
     if (!existing) {
       throw new Error(`Approval not found: ${input.approvalId}`);
     }
     if (existing.state !== 'pending') {
       return existing;
+    }
+    if (existing.expiresAt && (!Number.isFinite(Date.parse(existing.expiresAt)) || Date.parse(existing.expiresAt) <= Date.now())) {
+      const expired: ApprovalRequest = {
+        ...existing,
+        state: 'expired',
+        resolvedAt: new Date().toISOString(),
+      };
+      this.pending.delete(input.approvalId);
+      this.emit(expired);
+      entry?.reject(new Error('Approval request has expired'));
+      return expired;
+    }
+    if (!entry) {
+      throw new Error('Approval is no longer waiting on this daemon');
     }
 
     const updated: ApprovalRequest = {
@@ -122,19 +148,51 @@ export class ApprovalGate {
       resolvedAt: new Date().toISOString(),
     };
 
-    const entry = this.pending.get(input.approvalId);
     this.pending.delete(input.approvalId);
     this.emit(updated);
-    if (entry) {
-      entry.resolve({ decision: input.decision, note: input.note });
-    }
+    entry.resolve({ decision: input.decision, note: input.note });
     return updated;
   }
 
+  verifyValidApproval(approvalId: string, expectedDigest?: string): ApprovalRequest {
+    const approval = this.pending.get(approvalId)?.request ?? this.store.getApproval(approvalId);
+    if (!approval) {
+      throw new Error(`Approval not found: ${approvalId}`);
+    }
+    if (approval.state !== 'approved') {
+      throw new Error(`审批未处于已批准状态（当前：${approval.state}）。`);
+    }
+    if (approval.expiresAt) {
+      const expiresAtMs = Date.parse(approval.expiresAt);
+      if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
+        throw new Error('审批已过期，请重新提交确认。');
+      }
+    }
+    if (expectedDigest !== undefined && approval.planDigest !== expectedDigest) {
+      throw new Error('审批摘要与当前操作内容不匹配。');
+    }
+    return approval;
+  }
+
+  private expire(approval: ApprovalRequest, reason: string): void {
+    const entry = this.pending.get(approval.id);
+    this.pending.delete(approval.id);
+    this.emit({ ...approval, state: 'expired', resolvedAt: new Date().toISOString() });
+    entry?.reject(new Error(reason));
+  }
+
+  expireOrphans(sessionIds: Set<string>): void {
+    if (!sessionIds.size) return;
+    for (const approval of this.store.listApprovals(-1)) {
+      if (approval.state === 'pending' && sessionIds.has(approval.sessionId) && !this.hasPending(approval.id)) {
+        this.expire(approval, 'Execution interrupted');
+      }
+    }
+  }
+
   cancelAllPending(): void {
-    for (const [id, entry] of this.pending.entries()) {
-      this.pending.delete(id);
-      entry.reject(new Error('Daemon shutting down'));
+    for (const entry of this.pending.values()) {
+      this.expire(entry.request, 'Daemon shutting down');
     }
   }
 }

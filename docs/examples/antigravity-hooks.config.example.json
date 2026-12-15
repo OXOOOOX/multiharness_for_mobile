@@ -1,0 +1,45 @@
+{
+  "$schema": "https://multiharness.local/schemas/antigravity-hooks.example.json",
+  "description": "Opt-in per-project Antigravity hook configuration. Disabled by default; bind a project explicitly in MultiHarness before enabling.",
+  "enabled": false,
+  "project": {
+    "workspaceCwd": "/absolute/path/to/your/project",
+    "allowedTranscriptRoot": "/absolute/path/to/antigravity/transcripts"
+  },
+  "hooks": {
+    "sessionStart": {
+      "command": "node",
+      "args": [
+        "/absolute/path/to/MultiHarness/scripts/antigravity-hook-receiver.mjs",
+        "--hub-url",
+        "http://127.0.0.1:4310"
+      ],
+      "timeoutMs": 4000,
+      "passStdinJson": true,
+      "stripFields": [
+        "lastUserInput",
+        "env",
+        "credentials"
+      ]
+    },
+    "turnCompleted": {
+      "command": "node",
+      "args": [
+        "/absolute/path/to/MultiHarness/scripts/antigravity-hook-receiver.mjs",
+        "--hub-url",
+        "http://127.0.0.1:4310"
+      ],
+      "timeoutMs": 4000,
+      "passStdinJson": true,
+      "stripFields": [
+        "lastUserInput",
+        "env",
+        "credentials"
+      ]
+    }
+  },
+  "disableInstructions": [
+    "1. Set \"enabled\": false in this project hook config or remove the hook entries from your workspace settings.",
+    "2. In MultiHarness Web/API, disable the binding or revoke individual thread read authorization (which immediately purges in-memory transcript buffers)."
+  ]
+}

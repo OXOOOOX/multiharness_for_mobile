@@ -21,6 +21,14 @@ export interface ApprovalRequest {
   resolvedBy?: string;
   createdAt: string;
   resolvedAt?: string;
+  planDigest?: string;
+  planVersion?: number;
+  expiresAt?: string;
+  scopeKind?: 'readonly_plan' | 'write' | 'model_switch' | 'scope_expand' | 'patch_transfer' | 'experiment' | 'writeback' | 'tool';
+  targetCommit?: string;
+  targetWorktreeInstance?: string;
+  visibilityNotice?: string;
+  boundMeta?: Record<string, string>;
 }
 
 export interface ResolveApprovalInput {

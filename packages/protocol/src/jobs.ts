@@ -1,0 +1,62 @@
+export type AssistantKind = 'codex' | 'gemini' | 'deepseek';
+export type AgentMode = 'auto' | 'native' | 'background';
+
+export type AssistantPlan =
+  | { kind: 'reply'; message: string }
+  | { kind: 'train-smoke'; hostId: string; message: string }
+  | { kind: 'agent'; hostId: string; harness: AssistantKind; prompt: string; message: string;
+      mode?: 'native' | 'background'; cwd?: string };
+
+export interface SubmitJobInput {
+  requestId: string;
+  threadId?: string;
+  goal: string;
+  assistant: AssistantKind;
+  /** Overrides for the hub planner only. Absent values keep the CLI defaults. */
+  model?: string;
+  thinking?: string;
+  mode?: AgentMode;
+  cwd?: string;
+}
+
+export interface JobResult {
+  hostId: string;
+  hostName: string;
+  platform: string;
+  elapsedMs: number;
+  exitCode: number;
+  epochs?: number;
+  lossBefore?: number;
+  lossAfter?: number;
+  output?: string;
+  sessionId?: string;
+}
+
+export type JobStatus = 'planning' | 'awaiting_approval' | 'dispatching' | 'running'
+  | 'reconnecting' | 'completed' | 'denied' | 'failed' | 'interrupted';
+
+export interface AssistantJob extends SubmitJobInput {
+  id: string;
+  threadId: string;
+  status: JobStatus;
+  plan?: AssistantPlan;
+  approvalId?: string;
+  result?: JobResult;
+  summary?: string;
+  error?: string;
+  logs: { at: string; message: string }[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+// The worker only receives its approved step, never the rest of the conversation.
+export interface JobDispatch {
+  id: string;
+  plan: Exclude<AssistantPlan, { kind: 'reply' }>;
+}
+
+export interface JobExecution extends JobDispatch {
+  status: 'running' | 'completed' | 'failed' | 'interrupted';
+  result?: JobResult;
+  error?: string;
+}

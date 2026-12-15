@@ -6,11 +6,15 @@ import type {
   ApprovalRequest,
   ClientInboundFrame,
   ClientOutboundFrame,
-  CollabTask,
+  DaemonAction,
+  JobExecution,
   DaemonToHubFrame,
+  ExperimentComparison,
   HostInfo,
   HubToDaemonFrame,
   MailboxMessage,
+  ObservationState,
+  ObservationTarget,
   RpcAction,
   SessionEvent,
   SessionSummary,
@@ -18,17 +22,27 @@ import type {
 } from '@multiharness/protocol';
 import type { DaemonConfig } from '../config.js';
 import type { SqliteStore } from '../store/sqliteStore.js';
+import { RejectedDispatch } from '../runtime/jobCoordinator.js';
+import type { AuthManager } from './authManager.js';
+import { isLocalConsole } from './httpServer.js';
+import { challenge, matchesProof, proof } from './pairing.js';
 
 export interface HubActionHandler {
   getSnapshot(): Promise<SystemSnapshot>;
-  handleRpc(action: RpcAction): Promise<unknown>;
+  handleRpc(action: RpcAction, clientId: string): Promise<unknown>;
+  onClientDisconnected?(clientId: string): void;
   onRemoteSessionUpdate(session: SessionSummary): void;
   onRemoteSessionEvent(event: SessionEvent): void;
   onRemoteApprovalUpdate(approval: ApprovalRequest): void;
   onRemoteMailboxMessage(message: MailboxMessage): void;
+  onExecution(hostId: string, execution: JobExecution): void;
+  onRemoteExperimentUpdate?(hostId: string, experiment: ExperimentComparison): void;
+  onRemoteObservationPush?(hostId: string, target: ObservationTarget, state: Partial<ObservationState>): void;
+  onHostChanged(hostId: string, online: boolean): void;
 }
 
 interface PendingDaemonRpc {
+  ws: WebSocket;
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
@@ -38,25 +52,66 @@ export class WsHub {
   private readonly clientWss = new WebSocketServer({ noServer: true });
   private readonly daemonWss = new WebSocketServer({ noServer: true });
   private readonly clients = new Set<WebSocket>();
-  private readonly spokes = new Map<string, { ws: WebSocket; host: HostInfo }>();
+  private readonly clientIds = new Map<WebSocket, string>();
+  private readonly clientsById = new Map<string, WebSocket>();
+  private readonly spokes = new Map<string, { ws: WebSocket; host: HostInfo; protocolVersion: number }>();
   private readonly pendingDaemonRpcs = new Map<string, PendingDaemonRpc>();
+  private readonly registrationProofs = new WeakMap<http.IncomingMessage, string>();
 
   constructor(
     private readonly config: DaemonConfig,
     private readonly store: SqliteStore,
     private readonly handler: HubActionHandler,
+    private readonly authManager?: AuthManager,
   ) {
     this.setupClientWss();
     this.setupDaemonWss();
   }
 
-  attachToServer(server: http.Server): void {
+  get hasClients(): boolean { return this.clients.size > 0; }
+
+  attachToServer(server: http.Server, tunnelOnly = false): void {
     server.on('upgrade', (req, socket, head) => {
-      const url = new URL(req.url || '/', 'http://localhost');
-      if (!this.isAuthorized(req, url)) {
+      const url = URL.parse(req.url || '/', 'http://localhost');
+      if (!url) return socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+      if (tunnelOnly && url.pathname !== '/ws/daemon') {
+        socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+        return;
+      }
+      const local = this.config.desktop && url.pathname === '/ws/client';
+      const nonce = req.headers['x-mh-challenge'];
+      const pairing = url.pathname === '/ws/daemon' && typeof nonce === 'string' && /^[0-9a-f]{48}$/.test(nonce);
+      if (local) {
+        if (!isLocalConsole(req)) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        if (this.config.features.desktopUserSession && this.authManager) {
+          const token = this.authManager.extractTokenFromRequest(req, url);
+          try {
+            if (!token) throw new Error('Missing web user session');
+            this.authManager.authenticate(token, 'web_user');
+          } catch {
+            socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+        }
+      } else if (!pairing && !this.isAuthorized(req, url)) {
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
         socket.destroy();
         return;
+      } else if (url.pathname === '/ws/client' && this.config.features.desktopUserSession && this.authManager) {
+        const token = this.authManager.extractTokenFromRequest(req, url);
+        try {
+          if (!token) throw new Error('Missing web user session');
+          this.authManager.authenticate(token, 'web_user');
+        } catch {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return;
+        }
       }
 
       if (url.pathname === '/ws/client') {
@@ -85,7 +140,11 @@ export class WsHub {
 
   private setupClientWss(): void {
     this.clientWss.on('connection', (ws) => {
+      const clientId = `cli_${crypto.randomUUID().slice(0, 12)}`;
+      ws.on('error', () => ws.terminate());
       this.clients.add(ws);
+      this.clientIds.set(ws, clientId);
+      this.clientsById.set(clientId, ws);
       void this.sendInitialSnapshot(ws);
 
       ws.on('message', (raw) => {
@@ -94,6 +153,9 @@ export class WsHub {
 
       ws.on('close', () => {
         this.clients.delete(ws);
+        this.clientIds.delete(ws);
+        this.clientsById.delete(clientId);
+        this.handler.onClientDisconnected?.(clientId);
       });
     });
   }
@@ -116,8 +178,9 @@ export class WsHub {
     }
     if (parsed.type !== 'rpc_request') return;
 
+    const clientId = this.clientIds.get(ws) ?? 'unknown';
     try {
-      const result = await this.handler.handleRpc(parsed);
+      const result = await this.handler.handleRpc(parsed, clientId);
       this.sendToSocket(ws, {
         type: 'rpc_response',
         requestId: parsed.requestId,
@@ -135,8 +198,35 @@ export class WsHub {
   }
 
   private setupDaemonWss(): void {
-    this.daemonWss.on('connection', (ws) => {
+    this.daemonWss.on('headers', (headers, req) => {
+      const nonce = req.headers['x-mh-challenge'];
+      if (typeof nonce !== 'string' || !/^[0-9a-f]{48}$/.test(nonce)) return;
+      const server = challenge();
+      headers.push('X-MH-Reply: ' + server + '.' + proof(this.config.token, 'hub', nonce, server));
+      this.registrationProofs.set(req, proof(this.config.token, 'spoke', nonce, server));
+    });
+    this.daemonWss.on('connection', (ws, req) => {
+      const expectedProof = this.registrationProofs.get(req);
       let registeredHostId: string | null = null;
+      const peer = req.socket.remoteAddress?.replace(/^::ffff:/, '');
+      const connectedHost = (host: HostInfo): HostInfo => {
+        const addresses = Array.isArray(host.addresses) ? host.addresses : [];
+        return {
+          ...host, online: true, lastSeenAt: new Date().toISOString(),
+          connection: req.socket.localPort === this.config.tunnelPort ? 'tunnel' : 'direct',
+          addresses: peer && addresses.includes(peer) ? [peer, ...addresses.filter(ip => ip !== peer)] : addresses,
+        };
+      };
+      ws.on('error', () => ws.terminate());
+      const registrationTimeout = setTimeout(() => ws.terminate(), 10_000);
+      const timeout = setTimeout(() => ws.terminate(), 50_000);
+
+      const ownsSession = (session: SessionSummary): boolean => {
+        const old = this.store.getSession(session.sessionId);
+        return session.hostId === registeredHostId && session.address?.hostId === registeredHostId &&
+          session.address.sessionId === session.sessionId && session.address.harness === session.harness &&
+          (!old || (old.hostId === registeredHostId && old.harness === session.harness));
+      };
 
       ws.on('message', (raw) => {
         let frame: DaemonToHubFrame;
@@ -146,57 +236,100 @@ export class WsHub {
           return;
         }
 
+        if (!frame || typeof frame !== 'object') return;
         if (frame.type === 'daemon_register') {
+          if ((expectedProof && !matchesProof(frame.proof, expectedProof)) ||
+              registeredHostId || !frame.host?.hostId || frame.host.hostId === this.config.hostId ||
+              !Array.isArray(frame.sessions) || !Array.isArray(frame.host.harnesses)) {
+            ws.close(1008);
+            return;
+          }
+          clearTimeout(registrationTimeout);
           registeredHostId = frame.host.hostId;
-          const onlineHost: HostInfo = {
-            ...frame.host,
-            online: true,
-            lastSeenAt: new Date().toISOString(),
-          };
-          this.spokes.set(registeredHostId, { ws, host: onlineHost });
+          const protocolVersion = typeof frame.protocolVersion === 'number'
+            ? frame.protocolVersion
+            : (frame.host.protocolVersion ?? 1);
+          const onlineHost = { ...connectedHost(frame.host), protocolVersion };
+          this.spokes.get(registeredHostId)?.ws.terminate();
+          this.spokes.set(registeredHostId, { ws, host: onlineHost, protocolVersion });
           this.store.upsertHost(onlineHost);
           for (const s of frame.sessions) {
-            this.handler.onRemoteSessionUpdate(s);
+            if (s && ownsSession(s)) this.handler.onRemoteSessionUpdate(s);
           }
           this.sendToDaemon(ws, {
             type: 'daemon_registered',
             hubHostId: this.config.hostId,
+            protocolVersion: 2,
           });
           this.broadcast({ type: 'host_update', host: onlineHost });
+          this.handler.onHostChanged(registeredHostId, true);
+        } else if (!registeredHostId || this.spokes.get(registeredHostId)?.ws !== ws) {
+          ws.close(1008);
+          return;
         } else if (frame.type === 'daemon_heartbeat') {
-          const onlineHost: HostInfo = {
-            ...frame.host,
-            online: true,
-            lastSeenAt: new Date().toISOString(),
-          };
+          if (frame.host?.hostId !== registeredHostId || !Array.isArray(frame.host.harnesses)) return;
+          timeout.refresh();
+          const currentProto = this.spokes.get(registeredHostId)?.protocolVersion ?? 1;
+          const onlineHost = { ...connectedHost(frame.host), protocolVersion: frame.host.protocolVersion ?? currentProto };
           if (registeredHostId) {
-            this.spokes.set(registeredHostId, { ws, host: onlineHost });
+            this.spokes.set(registeredHostId, { ws, host: onlineHost, protocolVersion: onlineHost.protocolVersion });
           }
           this.store.upsertHost(onlineHost);
           this.broadcast({ type: 'host_update', host: onlineHost });
+          this.handler.onHostChanged(registeredHostId, true);
+        } else if (frame.type === 'execution_update') {
+          if (frame.execution?.id) this.handler.onExecution(registeredHostId, frame.execution);
+        } else if (frame.type === 'experiment_update') {
+          if (frame.experiment?.experimentId) {
+            this.handler.onRemoteExperimentUpdate?.(registeredHostId, frame.experiment);
+          }
+        } else if (frame.type === 'observation_push') {
+          if (frame.target?.hostId === registeredHostId) {
+            this.handler.onRemoteObservationPush?.(registeredHostId, frame.target, frame.state);
+          }
         } else if (frame.type === 'session_update') {
-          this.handler.onRemoteSessionUpdate(frame.session);
+          if (frame.session && ownsSession(frame.session)) this.handler.onRemoteSessionUpdate(frame.session);
         } else if (frame.type === 'session_event') {
+          const event = frame.event;
+          if (event?.address?.hostId !== registeredHostId || event.sessionId !== event.address.sessionId) return;
+          const session = this.store.getSession(event.sessionId);
+          if (!session || !ownsSession(session) || session.harness !== event.address.harness) return;
+          if (event.type === 'usage' && (event.usage?.hostId !== registeredHostId ||
+              event.usage.sessionId !== event.sessionId || event.usage.harness !== session.harness)) return;
           this.handler.onRemoteSessionEvent(frame.event);
         } else if (frame.type === 'approval_update') {
+          const approval = frame.approval;
+          if (approval?.address?.hostId !== registeredHostId || approval.sessionId !== approval.address.sessionId) return;
+          const session = this.store.getSession(approval.sessionId);
+          const old = this.store.getApproval(approval.id);
+          if (!session || !ownsSession(session) || session.harness !== approval.address.harness ||
+              (old && (old.address.hostId !== registeredHostId || old.sessionId !== approval.sessionId))) return;
           this.handler.onRemoteApprovalUpdate(frame.approval);
         } else if (frame.type === 'mailbox_message') {
           this.handler.onRemoteMailboxMessage(frame.message);
         } else if (frame.type === 'daemon_rpc_response') {
           const pending = this.pendingDaemonRpcs.get(frame.requestId);
-          if (pending) {
+          if (pending && pending.ws === ws) {
             clearTimeout(pending.timer);
             this.pendingDaemonRpcs.delete(frame.requestId);
             if (frame.ok) {
               pending.resolve(frame.result);
             } else {
-              pending.reject(new Error(frame.error || 'Remote daemon RPC failed'));
+              pending.reject(new RejectedDispatch(frame.error || 'Remote daemon RPC failed'));
             }
           }
         }
       });
 
       ws.on('close', () => {
+        clearTimeout(registrationTimeout);
+        clearTimeout(timeout);
+        for (const [id, pending] of this.pendingDaemonRpcs) {
+          if (pending.ws !== ws) continue;
+          clearTimeout(pending.timer);
+          this.pendingDaemonRpcs.delete(id);
+          pending.reject(new Error('执行设备已断开。'));
+        }
         if (!registeredHostId) return;
         const entry = this.spokes.get(registeredHostId);
         if (entry && entry.ws === ws) {
@@ -208,6 +341,7 @@ export class WsHub {
           };
           this.store.upsertHost(offlineHost);
           this.broadcast({ type: 'host_update', host: offlineHost });
+          this.handler.onHostChanged(registeredHostId, false);
         }
       });
     });
@@ -218,11 +352,24 @@ export class WsHub {
     return Boolean(entry && entry.ws.readyState === WebSocket.OPEN);
   }
 
+  getSpokeProtocolVersion(hostId: string): number {
+    const entry = this.spokes.get(hostId);
+    if (!entry || entry.ws.readyState !== WebSocket.OPEN) return 0;
+    return entry.protocolVersion;
+  }
+
   listConnectedSpokes(): HostInfo[] {
     return Array.from(this.spokes.values()).map((s) => s.host);
   }
 
-  async invokeSpokeRpc(hostId: string, action: RpcAction, timeoutMs = 20000): Promise<unknown> {
+  sendToClient(clientId: string, frame: ClientInboundFrame): boolean {
+    const ws = this.clientsById.get(clientId);
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    ws.send(JSON.stringify(frame));
+    return true;
+  }
+
+  async invokeSpokeRpc(hostId: string, action: DaemonAction, timeoutMs = 20000): Promise<unknown> {
     const entry = this.spokes.get(hostId);
     if (!entry || entry.ws.readyState !== WebSocket.OPEN) {
       throw new Error(`Remote host ${hostId} is offline`);
@@ -235,7 +382,7 @@ export class WsHub {
         reject(new Error(`Remote RPC timeout for host ${hostId}`));
       }, timeoutMs);
 
-      this.pendingDaemonRpcs.set(requestId, { resolve, reject, timer });
+      this.pendingDaemonRpcs.set(requestId, { ws: entry.ws, resolve, reject, timer });
       const payload: HubToDaemonFrame = {
         type: 'daemon_rpc_request',
         requestId,
@@ -288,7 +435,9 @@ export class WsHub {
       ws.terminate();
     }
     this.clients.clear();
-    for (const { ws } of this.spokes.values()) {
+    this.clientIds.clear();
+    this.clientsById.clear();
+    for (const ws of this.daemonWss.clients) {
       ws.terminate();
     }
     this.spokes.clear();

@@ -16,6 +16,43 @@ async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 
   throw new Error(`waitFor timed out after ${timeoutMs}ms`);
 }
 
+test('a permission requested offline returns with its session and can be denied after reconnect', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-reconnect-'));
+  const token = 'reconnect-test';
+  const hub = await createDaemon({
+    mode: 'hub-only', port: 0, host: '127.0.0.1', dataDir: path.join(root, 'hub'), token, hostId: 'hub',
+  });
+  const spoke = await createDaemon({
+    mode: 'spoke', hubUrl: `ws://127.0.0.1:${hub.port}/ws/daemon`,
+    dataDir: path.join(root, 'spoke'), token, hostId: 'bbk',
+  });
+  t.after(async () => {
+    await spoke.close();
+    await hub.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  await waitFor(() => hub.wsHub!.hasSpoke('bbk'));
+  await spoke.remoteBridge!.close();
+  await waitFor(() => !hub.wsHub!.hasSpoke('bbk'));
+  const session = await spoke.sessionManager.createSession({
+    harness: 'codex', prompt: 'Never launch this CLI', requireApprovalBeforeApply: true,
+  });
+  const pending = spoke.store.listApprovals()[0];
+  assert.equal(hub.store.getApproval(pending.id), null);
+  await spoke.remoteBridge!.start();
+  await waitFor(() => hub.store.getApproval(pending.id)?.state === 'pending');
+  assert.equal(hub.store.getSession(session.sessionId)?.status, 'awaiting_approval');
+  const response = await fetch(`http://127.0.0.1:${hub.port}/api/approvals/${pending.id}/resolve`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ decision: 'deny' }),
+  });
+  assert.equal(response.status, 200);
+  await waitFor(() => hub.store.getSession(session.sessionId)?.status === 'failed');
+  assert.equal(spoke.store.getApproval(pending.id)?.state, 'denied');
+  assert.equal(hub.store.getApproval(pending.id)?.state, 'denied');
+});
+
 test('hub-only VPS relay aggregates 2 spoke PCs and executes cross-PC workflow with artifacts & approvals', async () => {
   process.env.SIMULATOR_STEP_MS = '25';
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-test-'));

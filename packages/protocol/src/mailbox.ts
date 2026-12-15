@@ -51,6 +51,7 @@ export type CollabTaskStatus =
   | 'failed';
 
 export interface CollabStep {
+  cwd?: string;
   stepIndex: number;
   role: 'planner' | 'coder' | 'reviewer' | string;
   hostId: string;
@@ -76,6 +77,7 @@ export interface CollabTask {
 }
 
 export interface CollabWorkflowStepTarget {
+  cwd?: string;
   hostId?: string;
   harness: HarnessKind;
   remoteAgentId?: string;

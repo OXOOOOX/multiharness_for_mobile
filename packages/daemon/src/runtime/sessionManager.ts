@@ -4,18 +4,22 @@ import path from 'node:path';
 import type {
   AgentAddress,
   CreateSessionInput,
+  HostInfo,
   SessionEvent,
   SessionEventPayload,
   SessionStatus,
   SessionSummary,
   UsageRecord,
 } from '@multiharness/protocol';
+import type { AdapterTurnContext } from '../adapters/base.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import type { SqliteStore } from '../store/sqliteStore.js';
 import type { ApprovalGate } from './approvalGate.js';
 import type { WorktreeManager } from './worktreeManager.js';
+import { BridgeSessions } from './bridgeSessions.js';
+import { NativeSessions } from './nativeSessions.js';
 
-interface ActiveRun {
+interface TurnQueue {
   abortController: AbortController;
   promise: Promise<void>;
 }
@@ -27,8 +31,10 @@ export interface SessionManagerHooks {
 }
 
 export class SessionManager {
-  private readonly activeRuns = new Map<string, ActiveRun>();
-  private readonly sessionQueues = new Map<string, Promise<void>>();
+  readonly native?: NativeSessions;
+  readonly bridgeSessions?: BridgeSessions;
+  private readonly sessionQueues = new Map<string, TurnQueue>();
+  private closing = false;
 
   constructor(
     private readonly hostId: string,
@@ -38,10 +44,48 @@ export class SessionManager {
     private readonly approvalGate: ApprovalGate,
     private readonly worktreeManager: WorktreeManager,
     private readonly hooks: SessionManagerHooks = {},
-  ) {}
+    nativeHost?: HostInfo,
+    nativeRoot?: string,
+  ) {
+    if (nativeHost && nativeHost.mode !== 'hub-only') {
+      this.bridgeSessions = new BridgeSessions(hostId, registry.getHarnessRemoteAdapter(), store, {
+        closing: () => this.closing,
+        save: s => this.emitSession(s),
+        event: (s, payload) => this.emitEvent(s, payload),
+      }, nativeRoot);
+      this.native = new NativeSessions(nativeHost, store, {
+        save: s => this.emitSession(s),
+        running: id => this.sessionQueues.has(id),
+        start: (id, prompt, approved) => this.enqueueTurn(id, prompt, approved),
+        abort: id => this.abortSession(id),
+      }, nativeRoot);
+    }
+    // CLI subprocesses and their pending approval promises cannot be reattached after restart.
+    const interrupted = new Set<string>();
+    for (const session of store.listSessions(-1)) {
+      if (session.hostId !== hostId) continue;
+      if (session.native) {
+        session.native = { state: 'readonly', note: '执行端已重启，请核对历史后再接管。' };
+        store.upsertSession(session);
+      }
+      if (session.status !== 'running' && session.status !== 'awaiting_approval') continue;
+      const reason = '执行服务已重启，原会话中断，请确认执行结果后再试。';
+      interrupted.add(session.sessionId);
+      const failed: SessionSummary = {
+        ...session,
+        status: 'failed',
+        updatedAt: new Date().toISOString(),
+        lastMessagePreview: reason,
+      };
+      store.upsertSession(failed);
+      this.emitEvent(failed, { type: 'status', status: 'failed', reason });
+    }
+    approvalGate.expireOrphans(interrupted);
+  }
 
   getSession(sessionId: string): SessionSummary | null {
-    return this.store.getSession(sessionId);
+    const session = this.store.getSession(sessionId);
+    return session?.hostId === this.hostId ? session : null;
   }
 
   listLocalSessions(): SessionSummary[] {
@@ -70,19 +114,26 @@ export class SessionManager {
   }
 
   async createSession(input: CreateSessionInput): Promise<SessionSummary> {
-    const sessionId = `ses_${crypto.randomUUID().slice(0, 12)}`;
-    const requestedCwd = path.resolve(input.cwd?.trim() || this.defaultCwd);
-    const cwd = fs.existsSync(requestedCwd) ? requestedCwd : this.defaultCwd;
-
-    let worktreePath: string | undefined;
-    let branchName: string | undefined;
-    if (input.useWorktree) {
-      const wt = await this.worktreeManager.createWorktree(cwd, sessionId);
-      if (wt) {
-        worktreePath = wt.worktreePath;
-        branchName = wt.branchName;
-      }
+    if (this.closing) throw new Error('Daemon shutting down');
+    if (input.hostId && input.hostId !== this.hostId) throw new Error('Session target host mismatch');
+    if (!input.prompt?.trim()) throw new Error('请填写任务内容。');
+    this.registry.get(input.harness);
+    let remoteAgentId = input.remoteAgentId;
+    if (input.harness === 'harness_remote') {
+      const gateway = this.registry.getHarnessRemoteAdapter();
+      if (!gateway.listCachedAgents().length) await gateway.detect();
+      remoteAgentId ||= gateway.listCachedAgents()[0]?.id;
+      if (!remoteAgentId) throw new Error('Harness Remote 中没有可用 Agent。');
+      await gateway.checkAgent(remoteAgentId);
     }
+    const sessionId = `ses_${crypto.randomUUID().slice(0, 12)}`;
+    const rawCwd = path.resolve(input.cwd?.trim() || this.defaultCwd);
+    const cwd = input.harness === 'harness_remote' && this.bridgeSessions ? this.bridgeSessions.directory(rawCwd) : rawCwd;
+    this.checkDirectory(cwd);
+    const worktree = input.useWorktree
+      ? await this.worktreeManager.createWorktree(cwd, sessionId)
+      : undefined;
+    if (this.closing) throw new Error('Daemon shutting down');
 
     const now = new Date().toISOString();
     const address: AgentAddress = {
@@ -95,12 +146,12 @@ export class SessionManager {
       sessionId,
       hostId: this.hostId,
       harness: input.harness,
-      remoteAgentId: input.remoteAgentId,
+      remoteAgentId,
       address,
       title: input.title?.trim() || input.prompt.trim().slice(0, 48) || `${input.harness} session`,
       cwd,
-      worktreePath,
-      branchName,
+      worktreePath: worktree?.worktreePath,
+      branchName: worktree?.branchName,
       model: input.model,
       status: 'idle',
       requireApprovalBeforeApply: Boolean(input.requireApprovalBeforeApply),
@@ -119,24 +170,38 @@ export class SessionManager {
     return this.store.getSession(sessionId) ?? summary;
   }
 
-  async sendPrompt(sessionId: string, prompt: string): Promise<SessionSummary> {
-    const session = this.store.getSession(sessionId);
+  async sendPrompt(
+    sessionId: string,
+    prompt: string,
+    requestId?: string,
+    leaseToken?: string,
+  ): Promise<SessionSummary> {
+    const session = this.getSession(sessionId);
     if (!session) {
       throw new Error(`Session not found: ${sessionId}`);
+    }
+    if (!prompt?.trim()) throw new Error('请填写任务内容。');
+    if (session.native) {
+      if (session.native.state !== 'managed') throw new Error('请先接管原生会话。');
+      this.native?.verifyWriteLease(sessionId, leaseToken);
+      if (prompt.length > 64_000) throw new Error('原生消息过长。');
+      if (requestId !== undefined) {
+        if (typeof requestId !== 'string' || !/^[\w-]{1,128}$/.test(requestId)) throw new Error('无效请求 ID。');
+        if (!this.store.claimNativeRequest(sessionId, 'send:' + requestId, crypto.createHash('sha256').update(prompt).digest('hex'))) {
+          return session;
+        }
+      }
     }
     this.enqueueTurn(sessionId, prompt);
     return this.store.getSession(sessionId) ?? session;
   }
 
   async abortSession(sessionId: string): Promise<SessionSummary> {
-    const session = this.store.getSession(sessionId);
+    const session = this.getSession(sessionId);
     if (!session) {
       throw new Error(`Session not found: ${sessionId}`);
     }
-    const active = this.activeRuns.get(sessionId);
-    if (active) {
-      active.abortController.abort();
-    }
+    this.sessionQueues.get(sessionId)?.abortController.abort();
     const updated: SessionSummary = {
       ...session,
       status: 'aborted',
@@ -149,186 +214,223 @@ export class SessionManager {
 
   async waitForIdle(sessionId: string): Promise<SessionSummary | null> {
     const queued = this.sessionQueues.get(sessionId);
-    if (queued) {
-      await queued.catch(() => {});
+    await queued?.promise;
+    return this.getSession(sessionId);
+  }
+
+  private checkDirectory(cwd: string): void {
+    if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`主机 ${this.hostId} 上找不到工作目录：${cwd}`);
     }
-    return this.store.getSession(sessionId);
   }
 
-  private enqueueTurn(sessionId: string, prompt: string): void {
-    const previous = this.sessionQueues.get(sessionId) ?? Promise.resolve();
-    const next = previous
-      .catch(() => {})
-      .then(() => this.executeTurn(sessionId, prompt));
-    this.sessionQueues.set(sessionId, next);
+  private enqueueTurn(sessionId: string, prompt: string, approved = false): Promise<void> {
+    if (this.closing) throw new Error('Daemon shutting down');
+    const previous = this.sessionQueues.get(sessionId);
+    // One abort cancels the running turn and every prompt already queued behind it.
+    const abortController = previous && !previous.abortController.signal.aborted
+      ? previous.abortController
+      : new AbortController();
+    const promise = (previous?.promise ?? Promise.resolve()).then(async () => {
+      if (!abortController.signal.aborted) {
+        await this.executeTurn(sessionId, prompt, abortController.signal, approved);
+      }
+    });
+    const queue = { abortController, promise };
+    this.sessionQueues.set(sessionId, queue);
+    const release = () => {
+      if (this.sessionQueues.get(sessionId) === queue) this.sessionQueues.delete(sessionId);
+    };
+    void promise.then(release, release);
+    return promise;
   }
 
-  private async executeTurn(sessionId: string, prompt: string): Promise<void> {
-    const initial = this.store.getSession(sessionId);
+  private async executeTurn(sessionId: string, prompt: string, signal: AbortSignal, approved: boolean): Promise<void> {
+    const initial = this.getSession(sessionId);
     if (!initial) return;
 
-    const adapter = this.registry.get(initial.harness);
-    const abortController = new AbortController();
-    const runPromise = (async () => {
-      const updateStatus = (status: SessionStatus, reason?: string) => {
-        const cur = this.store.getSession(sessionId) ?? initial;
-        const next: SessionSummary = {
-          ...cur,
-          status,
-          updatedAt: new Date().toISOString(),
-        };
-        this.emitSession(next);
-        this.emitEvent(next, { type: 'status', status, reason });
+    const updateStatus = (status: SessionStatus, reason?: string) => {
+      const cur = this.store.getSession(sessionId) ?? initial;
+      const next: SessionSummary = {
+        ...cur,
+        status,
+        updatedAt: new Date().toISOString(),
       };
+      this.emitSession(next);
+      this.emitEvent(next, { type: 'status', status, reason });
+    };
 
-      this.emitEvent(initial, {
-        type: 'chunk',
-        role: 'system',
-        text: `[Prompt] ${prompt}\n`,
+    const requestApproval: AdapterTurnContext['requestApproval'] = async (req) => {
+      const cur = this.store.getSession(sessionId) ?? initial;
+      const { approval, promise } = this.approvalGate.request({
+        sessionId,
+        address: cur.address,
+        title: req.title,
+        description: req.description,
+        commandOrAction: req.commandOrAction,
+        risk: req.risk,
+        diffPreview: req.diffPreview,
+        signal: req.signal ? AbortSignal.any([signal, req.signal]) : signal,
       });
-      updateStatus('running');
+      updateStatus('awaiting_approval', req.title);
+      this.emitEvent(cur, { type: 'approval_requested', approval });
 
-      const effectiveCwd = initial.worktreePath || initial.cwd;
+      const decision = await promise;
+      this.emitEvent(cur, {
+        type: 'approval_resolved',
+        approvalId: approval.id,
+        decision: decision.decision,
+        note: decision.note,
+        resolvedBy: this.store.getApproval(approval.id)?.resolvedBy ?? 'console-user',
+      });
+      updateStatus('running', `Approval ${decision.decision}`);
+      return decision;
+    };
 
-      try {
-        const result = await adapter.runTurn({
-          sessionId,
-          hostId: this.hostId,
-          cwd: effectiveCwd,
-          prompt,
-          model: initial.model,
-          remoteAgentId: initial.remoteAgentId,
-          externalSessionId: initial.externalSessionId,
-          useWorktree: false,
-          requireApprovalBeforeApply: initial.requireApprovalBeforeApply,
-          signal: abortController.signal,
-          setExternalSessionId: (externalId) => {
-            const cur = this.store.getSession(sessionId);
-            if (!cur) return;
+    this.emitEvent(initial, {
+      type: 'chunk',
+      role: 'system',
+      text: `[Prompt] ${prompt}\n`,
+    });
+    updateStatus('running');
+
+    const effectiveCwd = initial.worktreePath || initial.cwd;
+
+    try {
+      this.checkDirectory(effectiveCwd);
+      const adapter = this.registry.get(initial.harness);
+      if (!approved && initial.requireApprovalBeforeApply && ['codex', 'gemini', 'deepseek', 'harness_remote'].includes(initial.harness)) {
+        // Ask before the agent sees the prompt, even if its gateway also offers tool-level approvals.
+        const decision = await requestApproval({
+          title: `允许 ${adapter.displayName} 执行本轮任务？`,
+          description: initial.native
+            ? `原生会话 · ${this.hostId} · ${effectiveCwd}。本轮将保留在原生客户端，Agent 的权限请求将单独审批。`
+            : initial.harness === 'harness_remote'
+              ? `网关 ${initial.remoteAgentId} · ${this.hostId} · ${effectiveCwd}。网关发出的工具权限请求将单独审批。`
+              : `主机 ${this.hostId} · ${effectiveCwd}。授权后 CLI 可在本轮内使用其已有权限，工具操作不会逐项确认。`,
+          commandOrAction: prompt,
+          risk: 'high',
+        });
+        if (decision.decision === 'deny') throw new Error('已拒绝执行本轮任务。');
+      }
+      signal.throwIfAborted();
+      if (initial.harness === 'harness_remote' && this.bridgeSessions &&
+          path.relative(effectiveCwd, this.bridgeSessions.directory(effectiveCwd))) {
+        throw new Error('网关项目目录已变更，请刷新后重试。');
+      }
+      // Never include pre-existing edits in the diff handed to another session.
+      const canCaptureDiff = initial.worktreePath || await this.worktreeManager.isClean(effectiveCwd);
+      signal.throwIfAborted();
+      const runtime = initial.native ? this.native : adapter;
+      if (!runtime) throw new Error('本机未启用原生会话。');
+      const result = await runtime.runTurn({
+        sessionId,
+        hostId: this.hostId,
+        cwd: effectiveCwd,
+        prompt,
+        model: initial.model,
+        remoteAgentId: initial.remoteAgentId,
+        externalSessionId: initial.externalSessionId,
+        useWorktree: false,
+        requireApprovalBeforeApply: initial.requireApprovalBeforeApply,
+        signal,
+        setExternalSessionId: (externalId) => {
+          const cur = this.store.getSession(sessionId);
+          if (!cur) return;
+          this.emitSession({
+            ...cur,
+            externalSessionId: externalId,
+            updatedAt: new Date().toISOString(),
+          });
+        },
+        emit: (payload) => {
+          const cur = this.store.getSession(sessionId) ?? initial;
+          if (payload.type === 'diff') {
             this.emitSession({
               ...cur,
-              externalSessionId: externalId,
+              latestDiff: payload.patch,
               updatedAt: new Date().toISOString(),
             });
-          },
-          emit: (payload) => {
-            const cur = this.store.getSession(sessionId) ?? initial;
-            if (payload.type === 'diff') {
+          } else if (payload.type === 'chunk' && payload.role === 'assistant') {
+            const preview = payload.text.trim().slice(0, 140);
+            if (preview) {
               this.emitSession({
                 ...cur,
-                latestDiff: payload.patch,
+                lastMessagePreview: preview,
                 updatedAt: new Date().toISOString(),
               });
-            } else if (payload.type === 'chunk' && payload.role === 'assistant') {
-              const preview = payload.text.trim().slice(0, 140);
-              if (preview) {
-                this.emitSession({
-                  ...cur,
-                  lastMessagePreview: preview,
-                  updatedAt: new Date().toISOString(),
-                });
-              }
             }
-            this.emitEvent(cur, payload);
-          },
-          requestApproval: async (req) => {
-            const cur = this.store.getSession(sessionId) ?? initial;
-            const { approval, promise } = this.approvalGate.request({
-              sessionId,
-              address: cur.address,
-              title: req.title,
-              description: req.description,
-              commandOrAction: req.commandOrAction,
-              risk: req.risk,
-              diffPreview: req.diffPreview,
-              signal: abortController.signal,
-            });
-            updateStatus('awaiting_approval', req.title);
-            this.emitEvent(cur, { type: 'approval_requested', approval });
+          }
+          this.emitEvent(cur, payload);
+        },
+        requestApproval,
+      });
 
-            const decision = await promise;
-            this.emitEvent(cur, {
-              type: 'approval_resolved',
-              approvalId: approval.id,
-              decision: decision.decision,
-              note: decision.note,
-              resolvedBy: 'mobile-user',
-            });
-            updateStatus('running', `Approval ${decision.decision}`);
-            return decision;
-          },
+      const gitDiff = canCaptureDiff ? await this.worktreeManager.readDiff(effectiveCwd) : null;
+      const latest = this.store.getSession(sessionId) ?? initial;
+      if (gitDiff && gitDiff !== latest.latestDiff) {
+        this.emitEvent(latest, {
+          type: 'diff',
+          summary: 'Git 工作区变更',
+          patch: gitDiff,
         });
-
-        const gitDiff = await this.worktreeManager.readDiff(effectiveCwd);
-        const latest = this.store.getSession(sessionId) ?? initial;
-        if (gitDiff && gitDiff !== latest.latestDiff) {
-          this.emitEvent(latest, {
-            type: 'diff',
-            summary: 'Git 工作区变更',
-            patch: gitDiff,
-          });
-        }
-
-        const usage: UsageRecord = {
-          id: `usg_${crypto.randomUUID().slice(0, 12)}`,
-          sessionId,
-          hostId: this.hostId,
-          harness: latest.harness,
-          model: latest.model,
-          promptTokens: result.promptTokens,
-          completionTokens: result.completionTokens,
-          totalTokens: result.totalTokens,
-          createdAt: new Date().toISOString(),
-        };
-        if (usage.totalTokens > 0) {
-          this.store.recordUsage(usage);
-          this.emitEvent(latest, { type: 'usage', usage });
-          this.hooks.onUsageRecorded?.(usage);
-        }
-
-        const finished: SessionSummary = {
-          ...latest,
-          status: abortController.signal.aborted ? 'aborted' : 'completed',
-          latestDiff: gitDiff ?? latest.latestDiff,
-          lastMessagePreview:
-            result.finalText.split(/\r?\n/).filter(Boolean).pop()?.slice(0, 140) ||
-            latest.lastMessagePreview,
-          promptTokens: latest.promptTokens + result.promptTokens,
-          completionTokens: latest.completionTokens + result.completionTokens,
-          totalTokens: latest.totalTokens + result.totalTokens,
-          updatedAt: new Date().toISOString(),
-        };
-        this.emitSession(finished);
-        this.emitEvent(finished, { type: 'status', status: finished.status });
-      } catch (err) {
-        const cur = this.store.getSession(sessionId) ?? initial;
-        const aborted = abortController.signal.aborted;
-        const message = err instanceof Error ? err.message : String(err);
-        const status: SessionStatus = aborted ? 'aborted' : 'failed';
-        if (!aborted) {
-          this.emitEvent(cur, { type: 'error', message });
-        }
-        const failed: SessionSummary = {
-          ...cur,
-          status,
-          lastMessagePreview: message.slice(0, 140),
-          updatedAt: new Date().toISOString(),
-        };
-        this.emitSession(failed);
-        this.emitEvent(failed, { type: 'status', status, reason: message });
-      } finally {
-        this.activeRuns.delete(sessionId);
       }
-    })();
 
-    this.activeRuns.set(sessionId, { abortController, promise: runPromise });
-    await runPromise;
+      const usage: UsageRecord = {
+        id: `usg_${crypto.randomUUID().slice(0, 12)}`,
+        sessionId,
+        hostId: this.hostId,
+        harness: latest.harness,
+        model: latest.model,
+        promptTokens: result.promptTokens,
+        completionTokens: result.completionTokens,
+        totalTokens: result.totalTokens,
+        createdAt: new Date().toISOString(),
+      };
+      if (usage.totalTokens > 0) {
+        this.store.recordUsage(usage);
+        this.emitEvent(latest, { type: 'usage', usage });
+        this.hooks.onUsageRecorded?.(usage);
+      }
+
+      const finished: SessionSummary = {
+        ...latest,
+        status: signal.aborted ? 'aborted' : 'completed',
+        latestDiff: gitDiff ?? latest.latestDiff,
+        lastMessagePreview:
+          result.finalText.split(/\r?\n/).filter(Boolean).pop()?.slice(0, 140) ||
+          latest.lastMessagePreview,
+        promptTokens: latest.promptTokens + result.promptTokens,
+        completionTokens: latest.completionTokens + result.completionTokens,
+        totalTokens: latest.totalTokens + result.totalTokens,
+        updatedAt: new Date().toISOString(),
+      };
+      this.emitSession(finished);
+      this.emitEvent(finished, { type: 'status', status: finished.status });
+    } catch (err) {
+      const cur = this.store.getSession(sessionId) ?? initial;
+      const aborted = signal.aborted;
+      const message = err instanceof Error ? err.message : String(err);
+      const status: SessionStatus = aborted ? 'aborted' : 'failed';
+      if (!aborted) {
+        this.emitEvent(cur, { type: 'error', message });
+      }
+      const failed: SessionSummary = {
+        ...cur,
+        status,
+        lastMessagePreview: message.slice(0, 140),
+        updatedAt: new Date().toISOString(),
+      };
+      this.emitSession(failed);
+      this.emitEvent(failed, { type: 'status', status, reason: message });
+    }
   }
 
   async shutdown(): Promise<void> {
-    for (const active of this.activeRuns.values()) {
-      active.abortController.abort();
-    }
-    await Promise.allSettled(Array.from(this.activeRuns.values()).map((a) => a.promise));
+    this.closing = true;
+    const queues = Array.from(this.sessionQueues.values());
+    for (const queue of queues) queue.abortController.abort();
+    await this.native?.close();
+    await Promise.allSettled(queues.map((queue) => queue.promise));
   }
 }

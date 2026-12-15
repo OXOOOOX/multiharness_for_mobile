@@ -1,0 +1,32 @@
+{
+  "manifestVersion": 2,
+  "id": "multiharness-sidebar",
+  "name": "MultiHarness 助理",
+  "version": "0.1.0",
+  "description": "Read-only MultiHarness project sidebar and Web handoff draft composer for Orca.",
+  "engines": {
+    "orca": ">=1.4.246"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "multiharness-sidebar",
+        "title": "MultiHarness 助理",
+        "icon": "blocks",
+        "entry": "src/panel.ts",
+        "ui": "components"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "storage:own"
+    }
+  ]
+}

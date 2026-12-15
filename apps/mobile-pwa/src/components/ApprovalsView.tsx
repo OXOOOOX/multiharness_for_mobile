@@ -2,19 +2,52 @@ import { useState } from 'react';
 import {
   formatAddress,
   type ApprovalRequest,
+  type AssistantJob,
+  type HostInfo,
   type ResolveApprovalInput,
 } from '@multiharness/protocol';
-import { Check, MessageSquarePlus, ShieldCheck, X } from 'lucide-react';
+import { AlertTriangle, Check, Clock, MessageSquarePlus, ShieldCheck, X } from 'lucide-react';
 
 interface ApprovalsViewProps {
   approvals: ApprovalRequest[];
+  jobs: AssistantJob[];
+  hosts: HostInfo[];
+  connected: boolean;
   onResolve: (input: ResolveApprovalInput) => Promise<void>;
 }
 
-export function ApprovalsView({ approvals, onResolve }: ApprovalsViewProps) {
+const scopeKindLabels: Record<NonNullable<ApprovalRequest['scopeKind']>, string> = {
+  readonly_plan: '只读计划',
+  write: '写入操作',
+  model_switch: '切换模型',
+  scope_expand: '扩大范围',
+  patch_transfer: '跨机补丁传输',
+  experiment: '算力实验',
+  writeback: '结果回写',
+  tool: '工具调用',
+};
+
+const stateLabels: Record<ApprovalRequest['state'], string> = {
+  pending: '待处理',
+  approved: '已批准',
+  denied: '已拒绝',
+  expired: '已过期',
+};
+
+export function ApprovalsView({ approvals, jobs, hosts, connected, onResolve }: ApprovalsViewProps) {
   const [notes, setNotes] = useState<Record<string, string>>({});
+  const [resolvingId, setResolvingId] = useState('');
   const pending = approvals.filter((a) => a.state === 'pending');
-  const history = approvals.filter((a) => a.state !== 'pending').slice(0, 20);
+  const history = approvals.filter((a) => a.state !== 'pending').slice(0, 25);
+
+  const resolve = async (input: ResolveApprovalInput) => {
+    setResolvingId(input.approvalId);
+    try {
+      await onResolve(input);
+    } finally {
+      setResolvingId('');
+    }
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -22,79 +55,140 @@ export function ApprovalsView({ approvals, onResolve }: ApprovalsViewProps) {
 
       {pending.length === 0 ? (
         <div className="card" style={{ textAlign: 'center', padding: 24 }}>
-          <ShieldCheck size={28} color="#34d399" style={{ marginBottom: 8 }} />
-          <div className="title-sm">暂无阻塞的权限请求</div>
-          <p className="muted">当任何一台电脑上的 Agent 需要执行危险命令、修改文件或跨机交接时，卡片会实时推送到这里。</p>
+          <ShieldCheck size={28} color="var(--ok)" style={{ marginBottom: 8 }} />
+          <div className="title-sm">暂无待审批任务</div>
         </div>
       ) : (
-        pending.map((apr) => (
-          <div key={apr.id} className="card" style={{ borderColor: 'rgba(251, 191, 36, 0.5)' }}>
-            <div className="card-header">
-              <span className="title-sm">{apr.title}</span>
-              <span className="badge warn">{apr.risk.toUpperCase()}</span>
-            </div>
-            <div className="badge neutral mono" style={{ marginBottom: 8 }}>
-              {formatAddress(apr.address)}
-            </div>
-            <p style={{ margin: '0 0 8px' }}>{apr.description}</p>
-            <div className="code-block" style={{ marginBottom: 8 }}>{apr.commandOrAction}</div>
+        pending.map((apr) => {
+          const plan = jobs.find((job) => job.approvalId === apr.id)?.plan;
+          const target = plan && plan.kind !== 'reply' ? plan.hostId : apr.address.hostId;
+          const offline = !hosts.some((host) => host.hostId === target && host.online);
+          const expiredByClock = Boolean(apr.expiresAt && Date.now() >= Date.parse(apr.expiresAt));
+          const busy = resolvingId === apr.id;
 
-            {apr.diffPreview && (
-              <details style={{ marginBottom: 10 }}>
-                <summary className="muted" style={{ cursor: 'pointer' }}>查看 Diff 预览</summary>
-                <div className="code-block" style={{ marginTop: 6 }}>{apr.diffPreview}</div>
-              </details>
-            )}
+          return (
+            <div key={apr.id} className="card" style={{ borderColor: 'rgba(251, 191, 36, 0.5)' }}>
+              <div className="card-header">
+                <div className="row-gap">
+                  <span className="title-sm">{apr.title}</span>
+                  {apr.scopeKind && (
+                    <span className="badge accent">{scopeKindLabels[apr.scopeKind]}</span>
+                  )}
+                </div>
+                <span className={'badge ' + (apr.risk === 'high' ? 'danger' : 'warn')}>
+                  {apr.risk.toUpperCase()}
+                </span>
+              </div>
 
-            <div className="field">
-              <input
-                className="input"
-                placeholder="可选：附带批注（例如要求顺便补充单测）"
-                value={notes[apr.id] ?? ''}
-                onChange={(e) => setNotes((prev) => ({ ...prev, [apr.id]: e.target.value }))}
-              />
-            </div>
+              <div className="row-gap" style={{ marginBottom: 8 }}>
+                <span className="badge neutral mono">{formatAddress(apr.address)}</span>
+                {apr.planDigest && (
+                  <span className="badge mono" title={apr.planDigest}>
+                    计划摘要 {apr.planDigest.slice(0, 12)}
+                    {apr.planVersion !== undefined ? ` · v${apr.planVersion}` : ''}
+                  </span>
+                )}
+                {apr.targetCommit && (
+                  <span className="badge mono" title={apr.targetCommit}>
+                    Commit {apr.targetCommit.slice(0, 8)}
+                  </span>
+                )}
+                {apr.targetWorktreeInstance && (
+                  <span className="badge mono">工作树 {apr.targetWorktreeInstance}</span>
+                )}
+                {apr.expiresAt && (
+                  <span className={'badge ' + (expiredByClock ? 'danger' : 'neutral')}>
+                    <Clock size={12} />
+                    {expiredByClock
+                      ? '已过有效期'
+                      : `有效期至 ${new Date(apr.expiresAt).toLocaleTimeString('zh-CN')}`}
+                  </span>
+                )}
+              </div>
 
-            <div className="row-gap">
-              <button
-                className="btn ok"
-                type="button"
-                onClick={() => void onResolve({ approvalId: apr.id, decision: 'approve' })}
-              >
-                <Check size={15} />
-                <span>批准</span>
-              </button>
-              <button
-                className="btn primary"
-                type="button"
-                onClick={() =>
-                  void onResolve({
-                    approvalId: apr.id,
-                    decision: 'approve_with_note',
-                    note: notes[apr.id] || '已放行，请保持改动精简。',
-                  })
-                }
-              >
-                <MessageSquarePlus size={15} />
-                <span>批注放行</span>
-              </button>
-              <button
-                className="btn danger"
-                type="button"
-                onClick={() =>
-                  void onResolve({
-                    approvalId: apr.id,
-                    decision: 'deny',
-                    note: notes[apr.id] || undefined,
-                  })
-                }
-              >
-                <X size={15} />
-                <span>拒绝</span>
-              </button>
+              {apr.visibilityNotice && (
+                <div className="error-banner" role="note" style={{ marginBottom: 8 }}>
+                  <AlertTriangle size={15} />
+                  <span>{apr.visibilityNotice}</span>
+                </div>
+              )}
+
+              <p style={{ margin: '0 0 8px' }}>{apr.description}</p>
+              <div className="code-block" style={{ marginBottom: 8 }}>{apr.commandOrAction}</div>
+
+              {apr.boundMeta && Object.keys(apr.boundMeta).length > 0 && (
+                <dl className="properties" style={{ margin: '8px 0' }}>
+                  {Object.entries(apr.boundMeta).map(([k, v]) => (
+                    <div key={k} style={{ display: 'contents' }}>
+                      <dt>{k}</dt>
+                      <dd className="mono">{v}</dd>
+                    </div>
+                  ))}
+                </dl>
+              )}
+
+              {offline && <p className="muted">设备离线，重新连接后可批准执行。</p>}
+
+              {apr.diffPreview && (
+                <details style={{ marginBottom: 10 }}>
+                  <summary className="muted" style={{ cursor: 'pointer' }}>查看 Diff 预览</summary>
+                  <div className="code-block" style={{ marginTop: 6 }}>{apr.diffPreview}</div>
+                </details>
+              )}
+
+              <div className="field">
+                <input
+                  className="input"
+                  placeholder="可选：附带批注（例如要求顺便补充单测）"
+                  value={notes[apr.id] ?? ''}
+                  onChange={(e) => setNotes((prev) => ({ ...prev, [apr.id]: e.target.value }))}
+                />
+              </div>
+
+              <div className="row-gap">
+                <button
+                  className="btn ok"
+                  type="button"
+                  disabled={!connected || offline || busy || expiredByClock}
+                  onClick={() => void resolve({ approvalId: apr.id, decision: 'approve' })}
+                >
+                  <Check size={15} />
+                  <span>批准</span>
+                </button>
+                <button
+                  className="btn primary"
+                  type="button"
+                  disabled={!connected || offline || busy || expiredByClock || !notes[apr.id]?.trim()}
+                  onClick={() =>
+                    void resolve({
+                      approvalId: apr.id,
+                      decision: 'approve_with_note',
+                      note: notes[apr.id].trim(),
+                    })
+                  }
+                >
+                  <MessageSquarePlus size={15} />
+                  <span>批注放行</span>
+                </button>
+                <button
+                  className="btn danger"
+                  type="button"
+                  disabled={!connected || busy || (offline && !plan && apr.scopeKind !== 'patch_transfer' && apr.scopeKind !== 'experiment' && apr.scopeKind !== 'readonly_plan')}
+                  onClick={() =>
+                    void resolve({
+                      approvalId: apr.id,
+                      decision: 'deny',
+                      note: notes[apr.id] || undefined,
+                    })
+                  }
+                >
+                  <X size={15} />
+                  <span>拒绝</span>
+                </button>
+              </div>
             </div>
-          </div>
-        ))
+          );
+        })
       )}
 
       {history.length > 0 && (
@@ -103,13 +197,17 @@ export function ApprovalsView({ approvals, onResolve }: ApprovalsViewProps) {
           {history.map((apr) => (
             <div key={apr.id} className="card" style={{ padding: '10px 12px' }}>
               <div className="card-header" style={{ marginBottom: 4 }}>
-                <span style={{ fontWeight: 600 }}>{apr.title}</span>
+                <div className="row-gap">
+                  <span style={{ fontWeight: 600 }}>{apr.title}</span>
+                  {apr.scopeKind && <span className="badge">{scopeKindLabels[apr.scopeKind]}</span>}
+                </div>
                 <span className={`badge ${apr.state === 'approved' ? 'ok' : 'danger'}`}>
-                  {apr.state}
+                  {stateLabels[apr.state]}
                 </span>
               </div>
               <div className="muted mono">
                 {formatAddress(apr.address)} · {apr.commandOrAction}
+                {apr.planDigest ? ` · ${apr.planDigest.slice(0, 10)}` : ''}
               </div>
             </div>
           ))}

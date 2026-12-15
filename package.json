@@ -2,7 +2,7 @@
   "name": "multiharness-for-mobile",
   "version": "0.1.0",
   "private": true,
-  "description": "Mobile-first multi-device, multi-agent command center for DeepSeek Harness, Codex CLI, and Gemini CLI.",
+  "description": "Desktop control for distributed ACP sessions, background agents and compute jobs.",
   "type": "module",
   "workspaces": [
     "packages/protocol",
@@ -10,12 +10,15 @@
     "apps/mobile-pwa"
   ],
   "scripts": {
-    "build": "npm run build -w @multiharness/protocol && npm run build -w @multiharness/daemon && npm run build -w @multiharness/mobile-pwa",
+    "build": "npm run build -w @multiharness/protocol && npm run build -w @multiharness/daemon && npm run build -w @multiharness/mobile-pwa && tsc -p apps/orca-plugin/tsconfig.json",
     "dev": "npm run build -w @multiharness/protocol && tsx packages/daemon/src/index.ts",
     "dev:daemon": "npm run build -w @multiharness/protocol && tsx watch packages/daemon/src/index.ts",
     "dev:web": "npm run dev -w @multiharness/mobile-pwa",
     "start": "node packages/daemon/dist/index.js",
-    "test": "npm run build -w @multiharness/protocol && tsx --test packages/daemon/test/*.test.ts"
+    "desktop": "node packages/daemon/dist/index.js --desktop --tunnel-port 4311",
+    "pack:spoke": "node scripts/pack-spoke.mjs",
+    "test": "npm run build -w @multiharness/protocol && tsx --test packages/daemon/test/*.test.ts",
+    "test:sim": "npm run build -w @multiharness/protocol && tsx --test packages/daemon/test/sim/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

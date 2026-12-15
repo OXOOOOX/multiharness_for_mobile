@@ -5,6 +5,15 @@ import path from 'node:path';
 
 export type DaemonMode = 'hub' | 'hub-only' | 'spoke';
 
+export interface FeatureFlags {
+  orcaReadOnly: boolean;
+  nativeObserve: boolean;
+  orcaPlugin: boolean;
+  orcaDrafts: boolean;
+  orcaDirectSend: boolean;
+  desktopUserSession: boolean;
+}
+
 export interface DaemonConfig {
   port: number;
   host: string;
@@ -12,6 +21,11 @@ export interface DaemonConfig {
   pwaDir: string;
   token: string;
   noAuth: boolean;
+  desktop: boolean;
+  tunnelPort?: number;
+  fallbackHub?: string;
+  nativeRoot?: string;
+  nativeCwd?: string;
   hostId: string;
   hostName: string;
   hubUrl?: string;
@@ -20,6 +34,8 @@ export interface DaemonConfig {
   harnessRemoteUrl?: string;
   harnessRemoteUser?: string;
   harnessRemotePass?: string;
+  orcaBin?: string;
+  features: FeatureFlags;
 }
 
 export interface PersistedIdentity {
@@ -51,7 +67,7 @@ function sanitizeHostId(name: string): string {
 }
 
 function loadOrCreateIdentity(dataDir: string, hostName: string): PersistedIdentity {
-  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const cfgFile = path.join(dataDir, 'identity.json');
   if (fs.existsSync(cfgFile)) {
     try {
@@ -68,7 +84,7 @@ function loadOrCreateIdentity(dataDir: string, hostName: string): PersistedIdent
     hostId: `${sanitizeHostId(hostName)}-${suffix}`,
     token: crypto.randomBytes(16).toString('hex'),
   };
-  fs.writeFileSync(cfgFile, JSON.stringify(identity, null, 2), 'utf8');
+  fs.writeFileSync(cfgFile, JSON.stringify(identity, null, 2), { mode: 0o600 });
   return identity;
 }
 
@@ -79,6 +95,11 @@ export interface ParseConfigOverrides {
   pwaDir?: string;
   token?: string;
   noAuth?: boolean;
+  desktop?: boolean;
+  tunnelPort?: number;
+  fallbackHub?: string;
+  nativeRoot?: string;
+  nativeCwd?: string;
   hostId?: string;
   hostName?: string;
   hubUrl?: string;
@@ -86,6 +107,8 @@ export interface ParseConfigOverrides {
   harnessRemoteUrl?: string;
   harnessRemoteUser?: string;
   harnessRemotePass?: string;
+  orcaBin?: string;
+  features?: Partial<FeatureFlags>;
 }
 
 export function parseDaemonConfig(
@@ -185,7 +208,53 @@ export function parseDaemonConfig(
     process.env.HARNESS_REMOTE_PASS ||
     undefined;
 
+  const desktop = mode === 'hub' && Boolean(args.get('desktop') || overrides.desktop);
+  if (desktop && noAuth) throw new Error('桌面模式需要为设备通道启用认证。');
+  if (mode === 'spoke' && !hubUrl) throw new Error('Spoke 需要通过 --hub 指定 Hub 的 WebSocket 地址。');
+  const tunnelPort = args.has('tunnel-port') ? Number(args.get('tunnel-port')) : overrides.tunnelPort;
+  if (tunnelPort !== undefined && (!desktop || !Number.isInteger(tunnelPort) || tunnelPort < 0 ||
+      tunnelPort > 65535 || args.get('tunnel-port') === true)) {
+    throw new Error('请在桌面模式下为 --tunnel-port 指定有效的本机端口。');
+  }
+  const fallbackHub = (args.get('fallback-hub') as string) || overrides.fallbackHub;
+  if (fallbackHub) {
+    const target = new URL(fallbackHub);
+    if (mode !== 'spoke' || !['ws:', 'wss:'].includes(target.protocol) ||
+        !['127.0.0.1', '[::1]'].includes(target.hostname) || target.pathname !== '/ws/daemon' ||
+        target.username || target.password || target.search || target.hash) {
+      throw new Error('--fallback-hub 需要指向本机隧道的 /ws/daemon。');
+    }
+  }
+
+  const root = (args.get('root') as string) || overrides.nativeRoot || process.env.MULTIHARNESS_NATIVE_ROOT;
+  const directory = (args.get('native-cwd') as string) || overrides.nativeCwd || process.env.MULTIHARNESS_NATIVE_CWD || root;
+  const orcaBin = (args.get('orca-bin') as string) || overrides.orcaBin || process.env.ORCA_BIN || undefined;
+  const orcaPlugin = Boolean(
+    overrides.features?.orcaPlugin ?? (args.get('enable-orca-plugin') || process.env.MULTIHARNESS_ENABLE_ORCA_PLUGIN === '1'),
+  );
+  const desktopUserSession = orcaPlugin || Boolean(
+    overrides.features?.desktopUserSession ?? (args.get('require-web-session') || process.env.MULTIHARNESS_REQUIRE_WEB_SESSION === '1'),
+  );
+  const features: FeatureFlags = {
+    orcaReadOnly: Boolean(
+      overrides.features?.orcaReadOnly ?? (args.get('enable-orca') || process.env.MULTIHARNESS_ENABLE_ORCA === '1'),
+    ),
+    nativeObserve: Boolean(
+      overrides.features?.nativeObserve ?? (args.get('enable-observe') || process.env.MULTIHARNESS_ENABLE_OBSERVE === '1'),
+    ),
+    orcaPlugin,
+    orcaDrafts: Boolean(
+      overrides.features?.orcaDrafts ?? (args.get('enable-orca-drafts') || process.env.MULTIHARNESS_ENABLE_ORCA_DRAFTS === '1'),
+    ),
+    orcaDirectSend: false,
+    desktopUserSession,
+  };
   return {
+    desktop,
+    nativeRoot: root ? fs.realpathSync.native(root) : undefined,
+    nativeCwd: fs.realpathSync.native(directory || process.cwd()),
+    tunnelPort,
+    fallbackHub,
     port: Number.isFinite(port) ? port : 4310,
     host: (args.get('host') as string) || overrides.host || process.env.HOST || '0.0.0.0',
     dataDir: defaultDataDir,
@@ -200,5 +269,7 @@ export function parseDaemonConfig(
     harnessRemoteUrl,
     harnessRemoteUser,
     harnessRemotePass,
+    orcaBin,
+    features,
   };
 }

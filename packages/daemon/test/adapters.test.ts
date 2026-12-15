@@ -68,7 +68,13 @@ test('GeminiAdapter parses stream-json message, tool_use, tool_result, and error
   assert.equal(toolRes[0].type, 'tool_result');
 });
 
-test('AdapterRegistry detects local codex CLI and builtin simulator', async () => {
+test('AdapterRegistry uses the configured CLI and always exposes the builtin simulator', async t => {
+  const original = process.env.CODEX_BIN;
+  process.env.CODEX_BIN = process.execPath;
+  t.after(() => {
+    if (original === undefined) delete process.env.CODEX_BIN;
+    else process.env.CODEX_BIN = original;
+  });
   const registry = new AdapterRegistry();
   const detected = await registry.detectAll();
   const sim = detected.find((d) => d.kind === 'simulator');
@@ -77,6 +83,8 @@ test('AdapterRegistry detects local codex CLI and builtin simulator', async () =
   const codex = detected.find((d) => d.kind === 'codex');
   assert.ok(codex);
   assert.equal(codex.available, true);
+  assert.equal(codex.binaryPath, process.execPath);
+  assert.equal(codex.version, process.version);
 });
 
 test('HarnessRemoteAdapter discovers agents, runs a turn, and bridges permission approval', async () => {
@@ -126,7 +134,11 @@ test('HarnessRemoteAdapter discovers agents, runs a turn, and bridges permission
 
     if (req.method === 'GET' && url.pathname === '/v1/agents/deepseek/permission') {
       if (!permissionReplied) {
-        json(200, [{ id: 'perm_1', permission: 'write_file', patterns: ['src/app.ts'] }]);
+        json(200, [
+          { id: 'unrelated', sessionID: 'hr_ses_2', permission: 'unrelated' },
+          { id: 'ambiguous', permission: 'missing_session' },
+          { id: 'perm_1', sessionID: 'hr_ses_1', permission: 'write_file', patterns: ['src/app.ts'] },
+        ]);
       } else {
         json(200, []);
       }
@@ -144,6 +156,10 @@ test('HarnessRemoteAdapter discovers agents, runs a turn, and bridges permission
 
     if (req.method === 'GET' && url.pathname === '/v1/agents/deepseek/session/hr_ses_1/message') {
       json(200, [
+        {
+          info: { id: 'msg2', sessionID: 'hr_ses_2', role: 'assistant', tokens: { input: 50, output: 1 } },
+          parts: [{ type: 'text', text: 'Unrelated message' }],
+        },
         {
           info: { id: 'msg1', role: 'assistant', tokens: { input: 120, output: 45 } },
           parts: [{ type: 'text', text: 'Bridged response from DeepSeek via harness-remote.' }],
@@ -188,7 +204,8 @@ test('HarnessRemoteAdapter discovers agents, runs a turn, and bridges permission
       emit: (ev) => {
         if (ev.type === 'chunk') emitted.push(ev.text);
       },
-      requestApproval: async () => {
+      requestApproval: async (request) => {
+        assert.equal(request.description, 'write_file');
         approvalCalled = true;
         return { decision: 'approve' };
       },
@@ -200,6 +217,7 @@ test('HarnessRemoteAdapter discovers agents, runs a turn, and bridges permission
     assert.equal(approvalCalled, true);
     assert.equal(permissionReplied, 'once');
     assert.match(res.finalText, /Bridged response from DeepSeek/);
+    assert.doesNotMatch(res.finalText, /Unrelated/);
     assert.equal(res.totalTokens, 165);
     assert.ok(emitted.join('').includes('Bridged response'));
   } finally {
