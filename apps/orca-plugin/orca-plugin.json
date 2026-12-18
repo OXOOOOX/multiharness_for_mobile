@@ -9,14 +9,14 @@
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
-  "main": "src/worker.ts",
+  "main": "src/orca-worker.ts",
   "contributes": {
     "panels": [
       {
         "id": "multiharness-sidebar",
         "title": "MultiHarness 助理",
         "icon": "blocks",
-        "entry": "src/panel.ts",
+        "entry": "src/orca-panel.ts",
         "ui": "components"
       }
     ]
@@ -24,6 +24,9 @@
   "capabilities": [
     {
       "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
     },
     {
       "kind": "storage:own"

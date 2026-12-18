@@ -26,24 +26,24 @@ test('desktop Hub requires approval, runs a single remote epoch and recovers the
   const oldBin = process.env.CODEX_BIN;
   // Only --version runs here. The planner is injected so CI needs no model account.
   process.env.CODEX_BIN = process.execPath;
-  t.after(() => {
+  let hub: Awaited<ReturnType<typeof createDaemon>> | undefined;
+  let spoke: Awaited<ReturnType<typeof createDaemon>> | undefined;
+  t.after(async () => {
+    await spoke?.close();
+    await hub?.close();
     if (oldBin) process.env.CODEX_BIN = oldBin;
     else delete process.env.CODEX_BIN;
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   const common = { host: '127.0.0.1', port: 0, token: 'test-only' };
-  const hub = await createDaemon({
+  hub = await createDaemon({
     ...common, hostId: 'mac', dataDir: join(dir, 'hub'), desktop: true,
   }, [], async ({ goal }) => ({ kind: 'train-smoke', hostId: 'bbk', message: goal }));
   const url = 'http://127.0.0.1:' + hub.port;
-  const spoke = await createDaemon({
+  spoke = await createDaemon({
     ...common, hostId: 'bbk', hostName: 'Windows test node', dataDir: join(dir, 'bbk'),
     hubUrl: 'ws://127.0.0.1:' + hub.port + '/ws/daemon',
   }, []);
-  t.after(async () => {
-    await spoke.close();
-    await hub.close();
-  });
   const call = async (path: string, body?: object) => {
     const response = await fetch(url + path, body && {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),

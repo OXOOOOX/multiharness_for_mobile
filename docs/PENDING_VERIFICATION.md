@@ -10,10 +10,10 @@
 
 - **已完成实现与模拟验收（`SIM_PASS`）**：
   - 全库完成 `A1–A2`、`B1–B5`、`C1–C2`、`D1–D2`、`E1–E3` 功能开发与界面集成，零新增第三方依赖（`package-lock.json` 与原基线一致，无原生 `node-gyp` 依赖）。
-  - **macOS 隔离验证**（Node `v24.24.0`）：`npm run build` 0 错误；`npm test` **71/71 通过**；`npm run test:sim` 连续两次 **20/20 通过**（覆盖 `S01–S16`、`T1–T9`、`R1–R5`）；`npm run pack:spoke` 成功；从交付包全新空目录离线 `npm ci --offline` 重建并复测通过。
-  - **Windows 10 原生验证**（Node `v24.15.0`、Git `2.54.0.windows.1`）：`npm ci`、`npm run build`、`npm run test:sim` **20/20 原生通过**、`npm run pack:spoke` 通过；实机 `nvidia-smi` `probeGpu()` 识别 GPU 并正确返回 `gpu_ready` / 覆写 `gpu_busy`；基线回归 **70/71 通过**（详见 P2 未尽项）。
+  - **macOS 隔离验证**（Node `v24.24.0`）：`npm run build` 0 错误；`npm test` **71/71 通过**（`3081ms`）；`npm run test:sim` 连续两次 **20/20 通过**（`2645ms` / `2890ms`，覆盖 `S01–S16`、`T1–T9`、`R1–R5`）；`npm run pack:spoke` 成功；从交付包全新空目录重建并复测通过。
+  - **Windows 10 原生验证**（Node `v24.15.0`、Git `2.54.0.windows.1`）：`npm ci`、`npm run build`、`npm run test:sim` **20/20 原生通过**、`npm run pack:spoke` 通过；实机 `nvidia-smi` `probeGpu()` 识别 GPU 并正确返回 `gpu_ready` / 覆写 `gpu_busy`；基线回归 **70/71 通过**（触发 `EPERM` 的 `jobs.test.ts` 第 1 用例 `t.after` 清理顺序现已修复，待 Windows 主机联机后复跑确认 71/71）。
   - **已完成的受控实机/外设检查**：
-    - Mac 真实无头 `orca serve`（`1.4.307`）客户端解析与停机降级（`{ id, ok, result, _meta }` 封套、`not_running`/`reachable: false`），以及 `apps/orca-plugin/orca-plugin.json` 通过 `orca plugin validate --json`（`valid: true`）。
+    - Mac 真实无头 `orca serve`（`1.4.307`）客户端解析与停机降级（`{ id, ok, result, _meta }` 封套、`not_running`/`reachable: false`）；补充真实 Orca 1.4.307 插件运行时入口 `apps/orca-plugin/src/{orca-runtime.d,orca-worker,orca-panel}.ts` 后，`orca plugin validate --json`（`valid: true`、0 警告）与 `orca plugin check --json`（`ok: true`、渲染 11 个声明式 UI 元素、0 问题 0 警告）均通过；且从真实 Orca 1.4.307 `orca plugin types` 生成的 Host API 1.10 契约确认 `terminal.sendText` 仅返回 `accepted`、`agent.launch` 无终态关联、`agent.tool.before` 对非 Claude 代理与 SSH/WSL 不阻断（佐证 `E2` `orcaDirectSend` 保持默认关闭）。
     - Mac 真实 Gemini CLI `0.73.0` OAuth 隔离验证（隔离环境下判定 `not_logged_in`）。
     - Mac 与 Windows 双方 `@agentclientprotocol/codex-acp` 本地 `initialize` + `session/list`（`codex-cli 0.177.4` / `0.169.0`）、Windows `resolveExecutable` 优先选用 `codex.cmd` 并跳过 `.ps1`。
     - Mac 真实 `dsh`（`0.2.2-rc.5`）本地模型发现（3 个模型）与免费只读本地回合。
@@ -26,7 +26,7 @@
 
 ### P0 · 云端 Codex 回合与真实 Codex Desktop 并发锁（`T3–T9`、`R2`）
 
-- **未尽原因**：隔离开发机无代理环境下直连 OpenAI API 超时，且未连接真实 Codex Desktop GUI 并发写入测试。
+- **未尽原因**：实机 `codex exec`（`0.177.4`）已可连通 ChatGPT 后端并启动回合（`thread.started`/`turn.started`），但当前账号触发 ChatGPT Codex 配额上限（`You’ve hit your usage limit`），且未连接真实 Codex Desktop GUI 并发写入测试。
 - **复验步骤**：
   1. 在专用测试项目启用 `nativeObserve`，并确保 OpenAI API 网络连通。
   2. 在真实 Codex Desktop 发送 `A`，在 Web 端验证自动发现、只读跟随、零抢锁及更新延迟目标（新会话发现 `< 20s`、事件正文 `< 2s`、快照 `< 8s`）。
@@ -55,20 +55,20 @@
   1. 使用 `npm run pack:spoke` 更新 Windows Spoke 运行包（确保 `protocolVersion: 2`）。
   2. 在任务或实验运行中途断开直连 LAN，验证经 `uu.command` 自动重连后的幂等对账与不重复执行。
 
-### P2 · 真实 Orca Desktop GUI 插件右栏与直发准入（`C1–C2`、`E2`）
+### P2 · 真实 Orca Desktop GUI 插件右栏实机窗口交互（`C1–C2`、`E2`）
 
-- **未尽原因**：无头 `orca serve` 与 `orca plugin validate` 已通过，但带界面的真实 Orca Desktop 1.4.307+ 插件右栏加载与交互尚未实机执行；`orcaDirectSend` 默认关闭。
+- **未尽原因**：无头 `orca serve`、`orca plugin validate`（`valid: true`、0 警告）及 `orca plugin check`（`ok: true`、渲染 11 个声明式组件、0 问题 0 警告）均已通过，且已通过真实 Orca 1.4.307 Host API 1.10 契约核实 `terminal.sendText` 仅返回 `accepted`、`agent.launch` 无终态关联、`agent.tool.before` 对非 Claude 代理与 SSH/WSL 不阻断；但带界面的真实 Orca Desktop GUI 窗口交互尚未实机执行，`orcaDirectSend` 保持默认关闭。
 - **复验步骤**：
   1. 在隔离项目中依次开启 `orcaReadOnly`、`orcaPlugin`（自动开启 `desktopUserSession`）与 `orcaDrafts`。
   2. 在 Orca Desktop 1.4.307+ 加载 `apps/orca-plugin`，验证一次性配对、只读侧栏上下文、工作树忙碌保护与草稿跳转 Web。
   3. 仅当目标 Orca 版本与 Agent 同时满足（1）stdin 传 prompt、（2）高风险工具审批可阻止、（3）请求与最终结果可靠关联三项实测证据时，才可评估开启 `orcaDirectSend`；否则保持默认禁用。
 
-### P2 · Windows 真实 CUDA/PyTorch 训练内核与基线 `jobs.test.ts` 清理顺序（`E3`）
+### P2 · Windows 真实 CUDA/PyTorch 训练内核与 `jobs.test.ts` 联机复跑（`E3`）
 
-- **未尽原因**：Windows 端已验证 `nvidia-smi` `probeGpu()` 状态探测与 CPU `dual-lr-mlp` 真实计算，但测试机未安装 `torch`/CUDA；另外未改动的基线测试 `packages/daemon/test/jobs.test.ts` 第 1 个用例在 Windows 下因 `t.after` FIFO 清理顺序触发 `rmSync` `EPERM`（Windows 基线 70/71 通过，macOS 71/71 通过）。
+- **未尽原因**：Windows 端已验证 `nvidia-smi` `probeGpu()` 状态探测与 CPU `dual-lr-mlp` 真实计算，但测试机未安装 `torch`/CUDA；先前触发 Windows `rmSync` `EPERM` 的基线 `packages/daemon/test/jobs.test.ts` 第 1 用例 `t.after` 清理顺序已修复（先关闭 `spoke`/`hub` 再带重试清理），因本次收口时 Windows 主机未在线，待联机后复跑确认 71/71。
 - **复验步骤**：
-  1. 在配置好 PyTorch/CUDA 环境的 Windows 主机上验证实际 GPU 核函数训练指标与显存监控。
-  2. 如需 Windows 原生 `npm test` 71/71 全绿，可将 `packages/daemon/test/jobs.test.ts` 第 1 个用例的 `t.after` 合并确保 `hub.close()` / `spoke.close()` 在 `rmSync` 之前完成。
+  1. 在 Windows 主机联机后复跑 `npm test`，确认 `71/71` 原生全通过。
+  2. 在配置好 PyTorch/CUDA 环境的 Windows 主机上验证实际 GPU 核函数训练指标与显存监控。
 
 ---
 
