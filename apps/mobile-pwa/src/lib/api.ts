@@ -177,7 +177,7 @@ export interface ModifyPlanPatch {
   mode?: 'auto' | 'native' | 'background';
   strictNoTrace?: boolean;
   targetHostId?: string;
-  targetHarness?: 'codex' | 'gemini' | 'deepseek';
+  targetHarness?: 'codex' | 'gemini' | 'deepseek' | 'antigravity';
   targetCwd?: string;
   externalSessionId?: string;
   accountScope?: string;

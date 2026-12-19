@@ -89,7 +89,7 @@ export class JobCoordinator {
     const { assistant, requestId, threadId, model, thinking, mode = 'auto' } = input;
     const goal = typeof input.goal === 'string' ? input.goal.trim() : '';
     if (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId) ||
-        !goal || goal.length > 16000 || !['codex', 'deepseek', 'gemini'].includes(assistant)) {
+        !goal || goal.length > 16000 || !['codex', 'deepseek', 'gemini', 'antigravity'].includes(assistant)) {
       throw new Error('请提供有效的请求 ID、助理和任务内容。');
     }
     if (!['auto', 'native', 'background'].includes(mode)) throw new Error('无效的执行模式。');

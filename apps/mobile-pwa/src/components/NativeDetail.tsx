@@ -137,6 +137,7 @@ function Message({ message, agent, model }: { message: NativeMessage; agent: str
 function defaultSourceKind(harness: NativeTarget['harness']): SourceKind {
   if (harness === 'codex') return 'codex_desktop';
   if (harness === 'gemini') return 'gemini_cli';
+  if (harness === 'antigravity') return 'antigravity_cli';
   return 'dsh';
 }
 

@@ -55,6 +55,7 @@ export const assistantNames: Record<AssistantKind, string> = {
   codex: 'Codex',
   gemini: 'Gemini',
   deepseek: 'DeepSeek',
+  antigravity: 'Antigravity',
 };
 
 type Selection = Pick<SubmitJobInput, 'model' | 'thinking'>;

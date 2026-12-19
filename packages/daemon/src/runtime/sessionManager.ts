@@ -299,7 +299,7 @@ export class SessionManager {
     try {
       this.checkDirectory(effectiveCwd);
       const adapter = this.registry.get(initial.harness);
-      if (!approved && initial.requireApprovalBeforeApply && ['codex', 'gemini', 'deepseek', 'harness_remote'].includes(initial.harness)) {
+      if (!approved && initial.requireApprovalBeforeApply && ['codex', 'gemini', 'deepseek', 'antigravity', 'harness_remote'].includes(initial.harness)) {
         // Ask before the agent sees the prompt, even if its gateway also offers tool-level approvals.
         const decision = await requestApproval({
           title: `允许 ${adapter.displayName} 执行本轮任务？`,

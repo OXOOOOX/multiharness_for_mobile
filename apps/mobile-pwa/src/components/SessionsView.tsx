@@ -19,7 +19,7 @@ interface CliDraftProps {
   onCreateSession: (input: CreateSessionInput) => Promise<SessionSummary>;
 }
 
-const FALLBACK_HARNESSES: HarnessKind[] = ['deepseek', 'codex', 'gemini', 'harness_remote', 'simulator'];
+const FALLBACK_HARNESSES: HarnessKind[] = ['deepseek', 'codex', 'gemini', 'antigravity', 'harness_remote', 'simulator'];
 
 export function CliDraft({ hosts, directory, members, onOpen, onClose, onCreateSession }: CliDraftProps) {
   const runnableHosts = useMemo(

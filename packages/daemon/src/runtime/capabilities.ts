@@ -311,28 +311,79 @@ export function probeLocalCapabilities(opts: ProbeLocalCapabilitiesOptions): Sou
       isSimulated,
     }),
   );
-  profiles.push(
-    buildProfile({
-      hostId: opts.hostId,
-      accountScope,
-      sourceKind: 'antigravity_cli',
-      configHash: agHash,
-      canDiscover: agConfigured,
-      canReadReplay: false,
-      canFollowReadonly: false,
-      canContinueSameThread: false,
-      canReleaseHandoff: false,
-      nativeVisibility: 'unverified',
-      canLocateExact: false,
-      backgroundHistoryIsolation: 'not_applicable',
-      observationMode: agConfigured ? 'index_only' : 'unavailable',
-      granularity: 'none',
-      availability: agConfigured ? 'unsupported_protocol' : 'unverified',
-      failureReason: 'agy acp / resume 仅支持导入副本，不支持原线程直接接管或实时跟随。',
-      verifiedAt,
-      isSimulated,
-    }),
-  );
+  const agCli = opts.harnesses.find((h) => h.kind === 'antigravity');
+  if (!agCli) {
+    profiles.push(
+      buildProfile({
+        hostId: opts.hostId,
+        accountScope,
+        sourceKind: 'antigravity_cli',
+        configHash: agHash,
+        canDiscover: agConfigured,
+        canReadReplay: false,
+        canFollowReadonly: false,
+        canContinueSameThread: false,
+        canReleaseHandoff: false,
+        nativeVisibility: 'unverified',
+        canLocateExact: false,
+        backgroundHistoryIsolation: 'not_applicable',
+        observationMode: agConfigured ? 'index_only' : 'unavailable',
+        granularity: 'none',
+        availability: agConfigured ? 'unsupported_protocol' : 'unverified',
+        failureReason: 'agy acp / resume 仅支持导入副本，不支持原线程直接接管或实时跟随。',
+        verifiedAt,
+        isSimulated,
+      }),
+    );
+  } else {
+    const agCliInstalled = Boolean(agCli.binaryPath);
+    const agCliLoggedIn = Boolean(agCliInstalled && agCli.available);
+    const agCliAcp = Boolean(agCliLoggedIn && agCli.acp);
+    const agCliAvailability: SourceAvailability = !agCliInstalled
+      ? 'not_installed'
+      : !agCliLoggedIn
+        ? 'not_logged_in'
+        : agCliAcp
+          ? 'ready'
+          : 'unsupported_protocol';
+    profiles.push(
+      buildProfile({
+        hostId: opts.hostId,
+        accountScope,
+        sourceKind: 'antigravity_cli',
+        harness: 'antigravity',
+        version: agCli.version,
+        configHash: hashConfig({
+          kind: 'antigravity_cli',
+          binaryPath: agCli.binaryPath,
+          version: agCli.version,
+          available: agCli.available,
+          acp: agCli.acp,
+          accountScope,
+        }),
+        canDiscover: agCliAcp,
+        canReadReplay: false,
+        canFollowReadonly: false,
+        canContinueSameThread: agCliAcp,
+        canReleaseHandoff: agCliAcp,
+        nativeVisibility: 'unverified',
+        canLocateExact: agCliLoggedIn,
+        backgroundHistoryIsolation: agCliLoggedIn ? 'may_leave_trace' : 'not_applicable',
+        observationMode: agCliAcp ? 'index_only' : 'unavailable',
+        granularity: agCliAcp ? 'metadata_only' : 'none',
+        availability: agCliAvailability,
+        failureReason: agCliAcp
+          ? undefined
+          : !agCliInstalled
+            ? agCli.note
+            : !agCliLoggedIn
+              ? agCli.note || 'Antigravity CLI (agy) 未登录或未就绪。'
+              : 'agy acp 未就绪或未启用原生会话接口。',
+        verifiedAt,
+        isSimulated,
+      }),
+    );
+  }
 
   // DSH: single history source regardless of local model name (Qwen/DeepSeek/Gemma etc.).
   const dsh = opts.harnesses.find((h) => h.kind === 'deepseek');

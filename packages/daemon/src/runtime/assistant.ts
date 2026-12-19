@@ -5,11 +5,13 @@ import type { AgentMode, AssistantKind, AssistantPlan, HostInfo } from '@multiha
 import { CodexAdapter } from '../adapters/codex.js';
 import { GeminiAdapter } from '../adapters/gemini.js';
 import { DeepSeekAdapter } from '../adapters/deepseek.js';
+import { AntigravityCliAdapter } from '../adapters/antigravityCli.js';
 
 const adapters = {
   codex: new CodexAdapter(),
   gemini: new GeminiAdapter(),
   deepseek: new DeepSeekAdapter(),
+  antigravity: new AntigravityCliAdapter(),
 };
 
 interface AgentInput {
@@ -103,7 +105,7 @@ export function parseAssistantPlan(text: string, hosts: HostInfo[]): AssistantPl
   // select a route, but must never provide an executable, cwd or session ID.
   if (kind === 'agent' && Object.keys(obj).length === (mode === undefined ? 5 : 6)
       && (mode === undefined || mode === 'native' || mode === 'background')
-      && (harness === 'codex' || harness === 'gemini' || harness === 'deepseek')
+      && (harness === 'codex' || harness === 'gemini' || harness === 'deepseek' || harness === 'antigravity')
       && host.harnesses.some(h => h.kind === harness && h.available && (mode !== 'native' || h.acp === true))
       && typeof prompt === 'string' && prompt.trim() && prompt.length <= 16_384) {
     return { kind, hostId, harness, prompt: prompt.trim(), message, ...(mode && { mode }) };

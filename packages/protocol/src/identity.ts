@@ -1,9 +1,10 @@
-export type HarnessKind = 'deepseek' | 'codex' | 'gemini' | 'harness_remote' | 'simulator';
+export type HarnessKind = 'deepseek' | 'codex' | 'gemini' | 'antigravity' | 'harness_remote' | 'simulator';
 
 export const HARNESS_LABELS: Record<HarnessKind, string> = {
   deepseek: 'DeepSeek Harness',
   codex: 'Codex CLI',
   gemini: 'Gemini CLI',
+  antigravity: 'Antigravity CLI',
   harness_remote: 'Harness Remote Bridge',
   simulator: 'Simulator (Demo)',
 };
@@ -27,6 +28,7 @@ export function parseAddress(raw: string): AgentAddress | null {
     harness !== 'deepseek' &&
     harness !== 'codex' &&
     harness !== 'gemini' &&
+    harness !== 'antigravity' &&
     harness !== 'harness_remote' &&
     harness !== 'simulator'
   ) {

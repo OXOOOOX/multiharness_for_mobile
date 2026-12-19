@@ -169,7 +169,7 @@ export function sourcesFor(hosts: HostInfo[], workspaces: Checkout[]): Source[] 
     if (!host) return [];
     const sources: Source[] = [];
     for (const h of host.harnesses) {
-      if (h.acp && (h.kind === 'codex' || h.kind === 'deepseek' || (h.kind === 'gemini' && h.available))) {
+      if (h.acp && (h.kind === 'codex' || h.kind === 'deepseek' || (h.kind === 'gemini' && h.available) || (h.kind === 'antigravity' && h.available))) {
         sources.push({ ...d, harness: h.kind });
       }
     }

@@ -58,7 +58,7 @@ function sources(host: HostInfo) {
   for (const harness of host.harnesses) {
     if (!harness) continue;
     const { kind, acp, available } = harness;
-    if (acp && (kind === 'codex' || kind === 'deepseek' || (kind === 'gemini' && available))) {
+    if (acp && (kind === 'codex' || kind === 'deepseek' || (kind === 'gemini' && available) || (kind === 'antigravity' && available))) {
       result.set(kind, { harness: kind });
     }
   }

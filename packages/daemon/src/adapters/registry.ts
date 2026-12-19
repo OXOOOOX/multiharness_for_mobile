@@ -3,6 +3,7 @@ import type { HarnessAdapter } from './base.js';
 import { CodexAdapter } from './codex.js';
 import { DeepSeekAdapter } from './deepseek.js';
 import { GeminiAdapter, discoverGeminiModels } from './gemini.js';
+import { AntigravityCliAdapter, discoverAntigravityModels } from './antigravityCli.js';
 import { discoverCodexModels } from './codexModels.js';
 import { discoverDeepSeekModels } from './deepseekModels.js';
 import { HarnessRemoteAdapter, type HarnessRemoteConfig } from './harnessRemote.js';
@@ -17,6 +18,7 @@ export class AdapterRegistry {
     this.register(new DeepSeekAdapter());
     this.register(new CodexAdapter());
     this.register(new GeminiAdapter());
+    this.register(new AntigravityCliAdapter());
     this.register(this.harnessRemoteAdapter);
     this.register(new SimulatorAdapter());
   }
@@ -44,11 +46,16 @@ export class AdapterRegistry {
 
   // Only the Hub plans jobs. Do not start extra discovery processes on workers.
   async detectForHub(previous?: DetectedHarness[]): Promise<DetectedHarness[]> {
-    const discover = { codex: discoverCodexModels, gemini: discoverGeminiModels, deepseek: discoverDeepSeekModels };
+    const discover = {
+      codex: discoverCodexModels,
+      gemini: discoverGeminiModels,
+      deepseek: discoverDeepSeekModels,
+      antigravity: discoverAntigravityModels,
+    };
     return Promise.all([...this.adapters.values()].map(async adapter => {
       const old = previous?.find(h => h.kind === adapter.kind);
       const kind = adapter.kind;
-      if (kind !== 'codex' && kind !== 'gemini' && kind !== 'deepseek') return old ?? adapter.detect();
+      if (kind !== 'codex' && kind !== 'gemini' && kind !== 'deepseek' && kind !== 'antigravity') return old ?? adapter.detect();
       const h = await adapter.detect();
       if (!h.available || !h.binaryPath) return h;
       try {

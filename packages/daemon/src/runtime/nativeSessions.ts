@@ -45,7 +45,7 @@ export function allowedProjectDirs(directories: Iterable<string>, root?: string)
     if (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(candidate)) continue;
     try {
       const dir = resolveSessionDirectory(candidate, root);
-      if (!/^(?:multiharness-agent|mh-gemini-models)-[a-z0-9]{6}$/i.test(path.basename(dir))) allowed.add(dir);
+      if (!/^(?:multiharness-agent|mh-gemini-models|mh-agy-models)-[a-z0-9]{6}$/i.test(path.basename(dir))) allowed.add(dir);
     } catch {
       // Ignore stale, unreadable and out-of-root projects without revealing their paths.
     }

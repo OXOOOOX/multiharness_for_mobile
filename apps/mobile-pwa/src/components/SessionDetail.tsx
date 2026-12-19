@@ -191,7 +191,7 @@ export function SessionDetail({
 
   const handleLocate = async () => {
     setError('');
-    if (api && (session.harness === 'codex' || session.harness === 'gemini' || session.harness === 'deepseek')) {
+    if (api && (session.harness === 'codex' || session.harness === 'gemini' || session.harness === 'deepseek' || session.harness === 'antigravity')) {
       try {
         const res = await api.native({
           action: 'locate',

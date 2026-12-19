@@ -11,7 +11,7 @@ import { runStreamingJsonCli, type AdapterTurnContext, type AdapterTurnResult } 
 
 const resolveModule = createRequire(import.meta.url).resolve;
 export const isNativeKind = (value: unknown): value is AssistantKind =>
-  value === 'codex' || value === 'gemini' || value === 'deepseek';
+  value === 'codex' || value === 'gemini' || value === 'deepseek' || value === 'antigravity';
 
 export function supportsNative(h: DetectedHarness): boolean {
   if (!h.binaryPath || !isNativeKind(h.kind)) return false;
@@ -73,6 +73,7 @@ function launcher(h: DetectedHarness): Launcher {
     return { bin: process.execPath, args: [resolveModule('@agentclientprotocol/codex-acp')], env };
   }
   if (h.kind === 'gemini') return { bin, args: ['--acp'], env };
+  if (h.kind === 'antigravity') return { bin, args: ['acp'], env };
   // DSH's ACP plugin has its own model route. Bind it to the same loopback
   // provider as the desktop profile without modifying the user's settings.
   const profile = localModelProfile();
@@ -245,7 +246,9 @@ export function locateNativeSession(
       ? `codex resume ${externalSessionId}`
       : harness.kind === 'gemini'
         ? `gemini --resume ${externalSessionId}`
-        : `dsh --session-id ${externalSessionId}`;
+        : harness.kind === 'antigravity'
+          ? `agy --conversation ${externalSessionId}`
+          : `dsh --session-id ${externalSessionId}`;
   const isDesktop = surface.includes('desktop');
   return {
     ok: true,
@@ -484,7 +487,16 @@ export class NativeAgent {
       const method = caps?.loadSession ? 'session/load' : caps?.sessionCapabilities?.resume ? 'session/resume' : undefined;
       if (!method) throw new Error('Agent 不支持恢复此会话。');
       if (method === 'session/resume') this.note = '已恢复上下文，此 Agent 仅返回接管后的消息。';
-      result = await this.client.request(method, { ...params, sessionId: existingId }, { signal });
+      try {
+        result = await this.client.request(method, { ...params, sessionId: existingId }, { signal });
+      } catch (err) {
+        const code = (err as { code?: unknown } | null)?.code;
+        const message = err instanceof Error ? err.message : String(err);
+        if (this.harness.kind === 'antigravity' && (code === -32002 || /-32002\b/.test(message))) {
+          throw new Error('agy acp 返回 -32002：无法直接接管 Antigravity Desktop / IDE 会话，仅支持接管 Antigravity CLI 原生会话（antigravity_cli 与 antigravity_desktop 严格隔离）。');
+        }
+        throw err;
+      }
     }
     this.acquired = true;
     if (this.harness.kind === 'codex') checkCodexMode(result);

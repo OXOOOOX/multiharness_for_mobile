@@ -60,7 +60,7 @@ export class JobRunner {
     }
     if (plan.kind === 'agent') {
       const agent = this.host.harnesses.find(h => h.kind === plan.harness && h.available);
-      if (!['codex', 'deepseek', 'gemini'].includes(plan.harness) || typeof plan.prompt !== 'string' ||
+      if (!['codex', 'deepseek', 'gemini', 'antigravity'].includes(plan.harness) || typeof plan.prompt !== 'string' ||
           !plan.prompt.trim() || plan.prompt.length > 16_384 || !agent) {
         throw new Error('缺少可执行的 Agent 或任务内容。');
       }

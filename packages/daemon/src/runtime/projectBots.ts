@@ -51,7 +51,7 @@ function config(input: BotConfig, hosts: HostInfo[], hubHostId: string): BotConf
     members, mode: input.mode, enabled: input.enabled, intervalMinutes: input.intervalMinutes,
   };
   if (input.mode === 'model') {
-    if (!input.assistant || !['codex', 'gemini', 'deepseek'].includes(input.assistant)) {
+    if (!input.assistant || !['codex', 'gemini', 'deepseek', 'antigravity'].includes(input.assistant)) {
       throw new Error('请选择可用的助理。');
     }
     bot.assistant = input.assistant;

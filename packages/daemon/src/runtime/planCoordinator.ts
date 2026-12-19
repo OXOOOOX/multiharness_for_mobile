@@ -25,7 +25,7 @@ import { isProjectPath } from './assistant.js';
 export const VISIBILITY_NOTICE_TEXT = '任务会在平台折叠，原客户端可能保留记录';
 const DEFAULT_MAX_PARALLEL_SUBTASKS = 2;
 const DEFAULT_PLAN_TTL_MS = 30 * 60_000;
-const VALID_ASSISTANTS = new Set<AssistantKind>(['codex', 'gemini', 'deepseek']);
+const VALID_ASSISTANTS = new Set<AssistantKind>(['codex', 'gemini', 'deepseek', 'antigravity']);
 const VALID_STEP_KINDS = new Set<PlanStepKind>([
   'reply',
   'native_continue',
@@ -136,6 +136,8 @@ function defaultSourceKindForHarness(harness?: AssistantKind): SourceKind {
       return 'gemini_cli';
     case 'deepseek':
       return 'dsh';
+    case 'antigravity':
+      return 'antigravity_cli';
     default:
       return 'simulator';
   }

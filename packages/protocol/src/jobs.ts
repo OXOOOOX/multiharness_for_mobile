@@ -1,4 +1,4 @@
-export type AssistantKind = 'codex' | 'gemini' | 'deepseek';
+export type AssistantKind = 'codex' | 'gemini' | 'deepseek' | 'antigravity';
 export type AgentMode = 'auto' | 'native' | 'background';
 
 export type AssistantPlan =

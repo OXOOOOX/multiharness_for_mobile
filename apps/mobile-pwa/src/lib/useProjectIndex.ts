@@ -164,7 +164,7 @@ export function useProjectIndex(
   const effectiveRefresh = refresh + autoRefresh;
   const defaults = hosts.flatMap(h => h.mode !== 'hub-only' && h.nativeCwd ? [{ hostId: h.hostId, cwd: h.nativeCwd }] : []);
   const discovery = hosts.flatMap(host => !connected || !host.online || !host.nativeCwd ? [] :
-    host.harnesses.flatMap<Source>(h => h.acp && (h.kind === 'codex' || h.kind === 'gemini' || h.kind === 'deepseek')
+    host.harnesses.flatMap<Source>(h => h.acp && (h.kind === 'codex' || h.kind === 'gemini' || h.kind === 'deepseek' || h.kind === 'antigravity')
       ? [{ hostId: host.hostId, cwd: host.nativeCwd!, harness: h.kind }] : []).concat((host.harnessRemoteAgents ?? []).map(a => ({
         hostId: host.hostId, cwd: host.nativeCwd!, harness: 'harness_remote' as const, remoteAgentId: a.id,
       }))));
