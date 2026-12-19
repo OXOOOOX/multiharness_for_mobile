@@ -152,7 +152,7 @@ test('AntigravityCliAdapter.detect respects auth state and AGY_BIN', async (t) =
     else process.env.HOME = origHome;
     if (origUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = origUserProfile;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   const fakeBin = writeFakeAgy(
@@ -199,7 +199,7 @@ test('AntigravityCliAdapter.runTurn sends prompt via stdin only and enforces rea
     else process.env.AGY_BIN = origBin;
     if (origArgvLog === undefined) delete process.env.MH_TEST_AGY_CAPTURE;
     else process.env.MH_TEST_AGY_CAPTURE = origArgvLog;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   const fakeBin = writeFakeAgy(
@@ -284,8 +284,10 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'agy-co
 
 test('NativeAgent runs agy acp and isolates -32002 desktop session errors', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-agy-acp-'));
-  t.after(() => {
-    fs.rmSync(dir, { recursive: true, force: true });
+  let agent: NativeAgent | undefined;
+  t.after(async () => {
+    if (agent) await agent.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   const fakeBin = writeFakeAgy(
@@ -294,6 +296,7 @@ test('NativeAgent runs agy acp and isolates -32002 desktop session errors', asyn
 import readline from 'node:readline';
 if (process.argv[2] !== 'acp') process.exit(2);
 const rl = readline.createInterface({ input: process.stdin });
+rl.on('close', () => process.exit(0));
 const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
 rl.on('line', (line) => {
   const req = JSON.parse(line);
@@ -347,8 +350,7 @@ rl.on('line', (line) => {
     },
   };
 
-  const agent = new NativeAgent(harness, dir, () => {});
-  t.after(() => agent.close());
+  agent = new NativeAgent(harness, dir, () => {});
   await agent.initialize();
 
   const listed = await agent.list();

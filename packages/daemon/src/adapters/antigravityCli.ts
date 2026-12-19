@@ -80,7 +80,7 @@ export async function discoverAntigravityModels(bin: string): Promise<AssistantM
   } catch {
     return [];
   } finally {
-    await fs.promises.rm(cwd, { recursive: true, force: true });
+    await fs.promises.rm(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
   }
 }
 

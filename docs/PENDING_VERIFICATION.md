@@ -11,9 +11,10 @@
 - **已完成实现与模拟验收（`SIM_PASS`）**：
   - 全库完成 `A1–A2`、`B1–B5`、`C1–C2`、`D1–D2`、`E1–E3` 功能开发与界面集成，零新增第三方依赖（`package-lock.json` 与原基线一致，无原生 `node-gyp` 依赖）。
   - **macOS 隔离验证**（Node `v24.24.0`）：`npm run build` 0 错误；`npm test` **77/77 通过**（含新增 `antigravityCli.test.ts` 6 项）；`npm run test:sim` 连续两次 **20/20 通过**（覆盖 `S01–S16`、`T1–T9`、`R1–R5`）；`npm run pack:spoke` 成功；从交付包全新空目录重建并复测通过。
-  - **Windows 10 原生验证**（Node `v24.15.0`、Git `2.54.0.windows.1`）：`npm ci`、`npm run build`、`npm run test:sim` **20/20 原生通过**、`npm run pack:spoke` 通过；实机 `nvidia-smi` `probeGpu()` 识别 GPU 并正确返回 `gpu_ready` / 覆写 `gpu_busy`；基线回归 **70/71 通过**（触发 `EPERM` 的 `jobs.test.ts` 第 1 用例 `t.after` 清理顺序现已修复，待 Windows 主机联机后复跑确认全量单测，含新增 `antigravityCli.test.ts`）。
+  - **Windows 10 原生验证**（Node `v24.15.0`、Git `2.54.0.windows.1`）：`npm ci`、`npm run build`、**`npm test` 77/77 原生通过**（已修复 `jobs.test.ts` 第 1 用例与 `antigravityCli.test.ts` 第 5 项的 Windows `t.after` FIFO 清理顺序）、**`npm run test:sim` 20/20 原生通过**、`npm run pack:spoke` 通过；实机 `nvidia-smi` `probeGpu()` 识别 GPU 并正确返回 `gpu_ready` / 覆写 `gpu_busy`。
   - **已完成的受控实机/外设检查**：
     - Mac 真实 Antigravity CLI **`agy 1.6.1`**（已卸载临时安装的 `@google/gemini-cli`）：验证 `AntigravityCliAdapter.detect()`（共享本地 Antigravity 登录态，`available: true`；空 `HOME` 隔离返回 `available: false`）、`discoverAntigravityModels()`（返回 23 个模型）、`agy acp` `initialize`（52–68ms）/`session/list`（首次云端 OAuth/配额/实验 RPC 耗时约 4–11s，网络波动偶发超 30s）/`session/new`，以及只读后台 `stream-json` 回合（`--sandbox --disable-slash-commands --no-server`，`permission_mode: request-review`，返回 `OK`、含 `conversation_id` 与 token 用量、零 stderr 告警）；同时确保 `antigravity_cli` 与 `antigravity_desktop` 严格隔离，拦截 `-32002`。
+    - Windows 真实 Antigravity CLI **`agy.exe 1.5.30`**：验证 `AntigravityCliAdapter.detect()`（`available: true`、`binaryIsExe: true`）、`NativeAgent.initialize()`（`agy acp` `OK`），并捕获修复 `discoverAntigravityModels()` 在 Windows 清理临时目录时的 `EBUSY` 异常（增加 `maxRetries: 10, retryDelay: 100` 与 `.catch(() => {})`，复测零异常退出，旧版 `1.5.30` 优雅返回 `[]`）。
     - Mac 真实无头 `orca serve`（`1.4.307`）客户端解析与停机降级（`{ id, ok, result, _meta }` 封套、`not_running`/`reachable: false`）；补充真实 Orca 1.4.307 插件运行时入口 `apps/orca-plugin/src/{orca-runtime.d,orca-worker,orca-panel}.ts` 后，`orca plugin validate --json`（`valid: true`、0 警告）与 `orca plugin check --json`（`ok: true`、渲染 11 个声明式 UI 元素、0 问题 0 警告）均通过；且从真实 Orca 1.4.307 `orca plugin types` 生成的 Host API 1.10 契约确认 `terminal.sendText` 仅返回 `accepted`、`agent.launch` 无终态关联、`agent.tool.before` 对非 Claude 代理与 SSH/WSL 不阻断（佐证 `E2` `orcaDirectSend` 保持默认关闭）。
     - Mac 旧版 Gemini CLI `0.73.0` OAuth 隔离验证（隔离环境下判定 `not_logged_in`）。
     - Mac 与 Windows 双方 `@agentclientprotocol/codex-acp` 本地 `initialize` + `session/list`（`codex-cli 0.177.4` / `0.169.0`）、Windows `resolveExecutable` 优先选用 `codex.cmd` 并跳过 `.ps1`。
@@ -64,12 +65,11 @@
   2. 在 Orca Desktop 1.4.307+ 加载 `apps/orca-plugin`，验证一次性配对、只读侧栏上下文、工作树忙碌保护与草稿跳转 Web。
   3. 仅当目标 Orca 版本与 Agent 同时满足（1）stdin 传 prompt、（2）高风险工具审批可阻止、（3）请求与最终结果可靠关联三项实测证据时，才可评估开启 `orcaDirectSend`；否则保持默认禁用。
 
-### P2 · Windows 真实 CUDA/PyTorch 训练内核与 `npm test` 联机复跑（`E3`）
+### P2 · Windows 真实 CUDA/PyTorch 训练内核（`E3`）
 
-- **未尽原因**：Windows 端已验证 `nvidia-smi` `probeGpu()` 状态探测与 CPU `dual-lr-mlp` 真实计算，但测试机未安装 `torch`/CUDA；先前触发 Windows `rmSync` `EPERM` 的基线 `packages/daemon/test/jobs.test.ts` 第 1 用例 `t.after` 清理顺序已修复（先关闭 `spoke`/`hub` 再带重试清理），因本次收口时 Windows 主机未在线，待联机后复跑确认全量单测（含新增 `antigravityCli.test.ts` 共 77 项）。
+- **未尽原因**：Windows 原生全套回归（`npm ci`、`npm run build`、`npm test` **77/77**、`npm run test:sim` **20/20**、`npm run pack:spoke`）、`nvidia-smi` `probeGpu()` 状态探测、CPU `dual-lr-mlp` 真实计算与 `agy.exe 1.5.30` 适配验证均已通过；仅因测试机未安装 `torch`/CUDA，真实 GPU 核函数训练待复验。
 - **复验步骤**：
-  1. 在 Windows 主机联机后复跑 `npm test`，确认 `77/77` 原生全通过。
-  2. 在配置好 PyTorch/CUDA 环境的 Windows 主机上验证实际 GPU 核函数训练指标与显存监控。
+  1. 在配置好 PyTorch/CUDA 环境的 Windows 主机上验证实际 GPU 核函数训练指标与显存监控。
 
 ---
 
