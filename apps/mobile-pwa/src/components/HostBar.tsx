@@ -129,7 +129,8 @@ export function HostBar({
                     {host.mode === 'hub-only' ? '中继 · ' : host.mode === 'hub' ? '主控 · ' : ''}
                     {platformLabel(host.platform)}
                     {host.mode === 'spoke' && (host.connection === 'tunnel'
-                      ? ' · 端口映射' : host.addresses[0] && ' · ' + host.addresses[0])}
+                      ? ' · 端口映射'
+                      : ' · 局域网直连' + (host.addresses[0] ? ` (${host.addresses[0]})` : ''))}
                   </small>
                 </span>
                 <span className={'dot ' + (host.online && wsStatus === 'connected' ? 'ok' : '')}
@@ -199,7 +200,16 @@ export function HostDetail({
           <dt>设备状态</dt><dd>{host.online ? '在线' : '离线'}</dd>
           <dt>操作系统</dt><dd>{platformLabel(host.platform)} · {host.arch}</dd>
           <dt>主机 ID</dt><dd className="mono">{host.hostId}</dd>
-          {host.mode === 'spoke' && <><dt>连接方式</dt><dd>{host.connection === 'tunnel' ? '端口映射' : '直连'}</dd></>}
+          {host.mode === 'spoke' && (
+            <>
+              <dt>连接方式</dt>
+              <dd>
+                {host.connection === 'tunnel'
+                  ? '端口映射（隧道）'
+                  : '局域网直连' + (host.addresses[0] ? `（${host.addresses[0]}）` : '')}
+              </dd>
+            </>
+          )}
           {host.addresses.length > 0 && <><dt>网络地址</dt><dd>{host.addresses.join('、')}</dd></>}
           {hardware && <>
             <dt>处理器</dt><dd>{hardware.cpu} · {hardware.cores} 核</dd>

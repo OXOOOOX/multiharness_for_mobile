@@ -89,13 +89,86 @@ export interface RunningDaemon {
   close: () => Promise<void>;
 }
 
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code !== 'ESRCH';
+  }
+}
+
+export function acquireDataDirLock(dataDir: string, hostId: string): () => void {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const lockPath = path.join(dataDir, 'daemon.lock');
+
+  const tryAcquire = (allowReclaim: boolean): number => {
+    try {
+      return fs.openSync(lockPath, 'wx', 0o600);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      let existingPid = 0;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid?: unknown };
+        if (typeof parsed?.pid === 'number') existingPid = parsed.pid;
+      } catch {
+        // Treat unreadable/corrupted lockfile as stale.
+      }
+      if (existingPid && existingPid !== process.pid && isPidAlive(existingPid)) {
+        throw new Error(
+          `数据目录 ${dataDir} 已被另一个 MultiHarness 进程 (PID ${existingPid}) 占用，请先停止旧进程，避免同设备重复连接抢占会话。`,
+        );
+      }
+      if (!allowReclaim) throw err;
+      try {
+        fs.unlinkSync(lockPath);
+      } catch (unlinkErr) {
+        if ((unlinkErr as NodeJS.ErrnoException)?.code !== 'ENOENT') throw unlinkErr;
+      }
+      return tryAcquire(false);
+    }
+  };
+
+  const fd = tryAcquire(true);
+  try {
+    fs.writeFileSync(
+      fd,
+      JSON.stringify({ pid: process.pid, hostId, startedAt: new Date().toISOString() }),
+      'utf8',
+    );
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    process.off('exit', release);
+    try {
+      const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid?: unknown };
+      if (parsed?.pid === process.pid) {
+        fs.unlinkSync(lockPath);
+      }
+    } catch {
+      // Already removed or unreadable.
+    }
+  };
+  process.once('exit', release);
+  return release;
+}
+
 export async function createDaemon(
   overrides: ParseConfigOverrides = {},
   argv: string[] = process.argv.slice(2),
   planner?: typeof planAssistant,
 ): Promise<RunningDaemon> {
   const config = parseDaemonConfig(argv, overrides);
-  const store = new SqliteStore(config.dataDir);
+  const releaseLock = acquireDataDirLock(config.dataDir, config.hostId);
+  let createdStore: SqliteStore | undefined;
+  try {
+  const store = (createdStore = new SqliteStore(config.dataDir));
   const features: FeatureFlags = { ...config.features };
   const authManager = new AuthManager(store);
   const capabilityRegistry = new CapabilityRegistry(store);
@@ -198,6 +271,9 @@ export async function createDaemon(
 
   const initialHost = await buildLocalHostInfo();
   store.upsertHost(initialHost);
+  if (config.mode === 'hub' || config.mode === 'hub-only') {
+    store.deduplicateOfflineSpokeHosts();
+  }
 
   let wsHub: WsHub | null = null;
   let remoteBridge: RemoteBridge | null = null;
@@ -1333,6 +1409,7 @@ export async function createDaemon(
       await new Promise<void>((resolve) => httpServer!.close(() => resolve()));
     }
     store.close();
+    releaseLock();
   };
 
   return {
@@ -1361,6 +1438,11 @@ export async function createDaemon(
     getSnapshot,
     close,
   };
+  } catch (err) {
+    try { createdStore?.close(); } catch { /* ignore */ }
+    releaseLock();
+    throw err;
+  }
 }
 
 async function main(): Promise<void> {

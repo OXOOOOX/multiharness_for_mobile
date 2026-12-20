@@ -8,6 +8,22 @@ import { isProjectPath, runReadOnlyAgent } from './assistant.js';
 
 const exec = promisify(execFile);
 
+export function detectFatalAgentOutputError(output: string): string | null {
+  const trimmed = output.trim();
+  if (!trimmed || trimmed.length > 1200) return null;
+  const matched =
+    /^codex can't reach\b/i.test(trimmed) ||
+    /\bworkspace routing discovery timed out\b/i.test(trimmed) ||
+    /^eligibility check failed:/i.test(trimmed) ||
+    /\b(?:failed to reach|could not connect to|cannot reach)\s+(?:chatgpt\.com|api\.openai\.com|daily-cloudcode-pa\.googleapis\.com|googleapis\.com)\b/i.test(trimmed) ||
+    /^(?:error|fatal):\s*(?:failed to connect|network error|econnrefused|etimedout|unexpected eof|401|403|unauthorized|authentication failed)/i.test(trimmed);
+  if (!matched) return null;
+  if (/reach|timed out|eof|connect|proxy|network/i.test(trimmed)) {
+    return `执行端 Agent 网络连接失败（请检查目标设备的网络或 HTTP_PROXY/HTTPS_PROXY 配置）：${trimmed.slice(0, 400)}`;
+  }
+  return `执行端 Agent 失败：${trimmed.slice(0, 400)}`;
+}
+
 export async function localHardware(): Promise<HostInfo['hardware']> {
   const cpus = os.cpus();
   let gpus: string[] = [];
@@ -112,6 +128,10 @@ export class JobRunner {
           ? await this.runNative!({ id: execution.id, plan }, signal)
           : { output: await runReadOnlyAgent({ goal: plan.prompt, assistant: plan.harness, signal }) };
       signal.throwIfAborted();
+      if ('output' in outcome && typeof outcome.output === 'string') {
+        const fatal = detectFatalAgentOutputError(outcome.output);
+        if (fatal) throw new Error(fatal);
+      }
       execution.result = {
         hostId: this.host.hostId,
         hostName: this.host.name,

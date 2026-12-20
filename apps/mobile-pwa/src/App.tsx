@@ -100,6 +100,10 @@ function Workspace({
   const [bots, setBots] = useState<ProjectBot[]>([]);
   const [botLink, setBotLink] = useState<{ id: string; opened: number }>();
   const [seed, setSeed] = useState<{ goal: string; cwd: string }>();
+  const [retractedComposer, setRetractedComposer] = useState<{
+    draft: string;
+    attachedProjectIds: string[];
+  } | null>(null);
   const [orcaDraft, setOrcaDraft] = useState<OrcaDraft | null>(null);
   const [nativeLink, setNativeLink] = useState<NativeLink>();
   const [showConnectModal, setShowConnectModal] = useState(false);
@@ -203,6 +207,9 @@ function Workspace({
           break;
         case 'host_update':
           setHosts((prev) => upsertById(prev, frame.host, (h) => h.hostId, false));
+          break;
+        case 'hosts_snapshot':
+          setHosts(frame.hosts);
           break;
         case 'session_update':
           mergeSession(frame.session);
@@ -386,12 +393,14 @@ function Workspace({
     setNativeLink(undefined);
     setBotLink(undefined);
     setSeed(undefined);
+    setRetractedComposer(null);
     setSelectedHostId('all');
   };
 
   const handleSubmit = async (input: SubmitJobInput) => {
     const job = await api.submitJob(input);
     setSeed((currentSeed) => (currentSeed === seed ? undefined : currentSeed));
+    setRetractedComposer(null);
     setOrcaDraft(null);
     setJobs((prev) => mergeJob(prev, job));
     setThreadId((id) => (id === threadId ? job.threadId : id));
@@ -563,6 +572,7 @@ function Workspace({
                             navigate('assistant');
                             setActiveProjectId(g.id);
                             setSeed(undefined);
+                            setRetractedComposer(null);
                             setOrcaDraft(null);
                             const matching = threads
                               .filter((turns) => threadMatchesProject(turns, g.id))
@@ -615,6 +625,7 @@ function Workspace({
                       aria-current={tab === 'assistant' && threadId === first.threadId ? 'true' : undefined}
                       onClick={() => {
                         navigate('assistant');
+                        setRetractedComposer(null);
                         setThreadId(first.threadId);
                       }}
                     >
@@ -636,6 +647,14 @@ function Workspace({
           <AssistantView
             key={JSON.stringify([hubHostId, threadId ?? 'new'])}
             seed={threadId === null ? seed : undefined}
+            retractedComposer={threadId === null ? retractedComposer : null}
+            onConsumeRetracted={() => setRetractedComposer(null)}
+            onRetractToNew={(payload) => {
+              setSeed(undefined);
+              setOrcaDraft(null);
+              setRetractedComposer(payload);
+              setThreadId(null);
+            }}
             orcaDraft={orcaDraft}
             api={api}
             hubBaseUrl={connConfig.hubBaseUrl}
@@ -666,11 +685,13 @@ function Workspace({
             onResolve={handleResolveApproval}
             onSelectThread={(nextThreadId) => {
               setSeed(undefined);
+              setRetractedComposer(null);
               setOrcaDraft(null);
               setThreadId(nextThreadId);
             }}
             onNew={() => {
               setSeed(undefined);
+              setRetractedComposer(null);
               setOrcaDraft(null);
               setThreadId(null);
             }}

@@ -40,6 +40,7 @@ import {
   PanelRight,
   Pencil,
   Plus,
+  RefreshCw,
   RotateCcw,
   Route,
   ShieldCheck,
@@ -204,6 +205,9 @@ function active(job: AssistantJob) {
 
 interface AssistantProps {
   seed?: { goal: string; cwd: string };
+  retractedComposer?: { draft: string; attachedProjectIds: string[] } | null;
+  onConsumeRetracted?: () => void;
+  onRetractToNew?: (payload: { draft: string; attachedProjectIds: string[] }) => void;
   orcaDraft?: OrcaDraft | null;
   api?: MultiHarnessApi;
   hosts: HostInfo[];
@@ -927,6 +931,9 @@ function PlanCard({
 
 export function AssistantView({
   seed,
+  retractedComposer,
+  onConsumeRetracted,
+  onRetractToNew,
   orcaDraft,
   api,
   hosts,
@@ -962,11 +969,13 @@ export function AssistantView({
   const [strictNoTrace, setStrictNoTrace] = useState(false);
   const [cwd, setCwd] = useState(orcaDraft?.cwd ?? seed?.cwd ?? latest?.cwd ?? '');
   const [attachedProjectIds, setAttachedProjectIds] = useState<string[]>(() => {
+    if (retractedComposer?.attachedProjectIds) return retractedComposer.attachedProjectIds;
     if (latest?.attachedProjectIds?.length) return latest.attachedProjectIds;
     if (activeProjectId) return [activeProjectId];
     if (latest?.projectGroupId) return [latest.projectGroupId];
     return [];
   });
+  const activeProjectMounted = useRef(false);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const attachMenuRef = useRef<HTMLDivElement>(null);
   const [rememberedJobId, setRememberedJobId] = useState<string | null>(null);
@@ -974,6 +983,10 @@ export function AssistantView({
   const projectGroupId = attachedProjectIds.length === 1 ? attachedProjectIds[0] : '';
 
   useEffect(() => {
+    if (!activeProjectMounted.current) {
+      activeProjectMounted.current = true;
+      return;
+    }
     if (activeProjectId) {
       setAttachedProjectIds((prev) => (prev.includes(activeProjectId) ? prev : [activeProjectId]));
       setCwd('');
@@ -982,6 +995,13 @@ export function AssistantView({
       setAttachedProjectIds([]);
     }
   }, [activeProjectId]);
+
+  useEffect(() => {
+    if (retractedComposer) {
+      onConsumeRetracted?.();
+      input.current?.focus();
+    }
+  }, [retractedComposer, onConsumeRetracted]);
 
   const toggleAttachedProject = (gid: string) => {
     setAttachedProjectIds((prev) => {
@@ -1000,7 +1020,9 @@ export function AssistantView({
     () => `assistant:${latest?.threadId ?? 'new'}`,
     [latest?.threadId],
   );
-  const [draft, setDraft] = useState(() => orcaDraft?.prompt ?? seed?.goal ?? loadDraft(draftStorageKey));
+  const [draft, setDraft] = useState(
+    () => retractedComposer?.draft ?? orcaDraft?.prompt ?? seed?.goal ?? loadDraft(draftStorageKey),
+  );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [inspecting, setInspecting] = useState('');
@@ -1790,6 +1812,52 @@ export function AssistantView({
                             <GitBranch size={12} />
                             <span>从此处分支</span>
                           </button>
+                          {isLast && (job.status === 'failed' || job.status === 'interrupted') && (
+                            <button
+                              type="button"
+                              className="turn-action-btn"
+                              disabled={!canMutateTurn || !connected || submitting || !harness || Boolean(warning)}
+                              title="使用当前模型与配置一键重试本轮提问"
+                              onClick={async () => {
+                                if (!api || !selected) return;
+                                setTurnBusyId(job.id);
+                                setSubmitting(true);
+                                setError('');
+                                try {
+                                  const res = await api.rewindAssistantThread({
+                                    threadId: job.threadId,
+                                    beforeJobId: job.id,
+                                  });
+                                  const retryAttached = attachedProjectIds.length
+                                    ? attachedProjectIds
+                                    : (job.attachedProjectIds ?? (job.projectGroupId ? [job.projectGroupId] : []));
+                                  const retryProject = mode === 'native' && customPathOpen ? cwd.trim() || undefined : undefined;
+                                  const effectiveStrictNoTrace = mode !== 'native' && strictNoTrace ? true : undefined;
+                                  await onSubmit({
+                                    goal: job.goal,
+                                    assistant: selected,
+                                    mode,
+                                    ...(effectiveStrictNoTrace ? { strictNoTrace: true } : {}),
+                                    cwd: retryProject,
+                                    ...(!retryProject && retryAttached.length === 1 ? { projectGroupId: retryAttached[0] } : {}),
+                                    ...(retryAttached.length ? { attachedProjectIds: retryAttached } : {}),
+                                    model: model || undefined,
+                                    thinking: thinking || undefined,
+                                    requestId: newRequestId(),
+                                    threadId: res.jobs.length ? job.threadId : undefined,
+                                  });
+                                } catch (err) {
+                                  setError(err instanceof Error ? err.message : String(err));
+                                } finally {
+                                  setTurnBusyId(null);
+                                  setSubmitting(false);
+                                }
+                              }}
+                            >
+                              <RefreshCw size={12} />
+                              <span>重试</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="turn-action-btn"
@@ -1800,15 +1868,29 @@ export function AssistantView({
                               setTurnBusyId(job.id);
                               setError('');
                               try {
+                                const keepAttached = attachedProjectIds.length
+                                  ? attachedProjectIds
+                                  : (job.attachedProjectIds ?? (job.projectGroupId ? [job.projectGroupId] : []));
                                 const res = await api.rewindAssistantThread(
                                   isLast
                                     ? { threadId: job.threadId, beforeJobId: job.id }
                                     : { threadId: job.threadId, upToJobId: job.id },
                                 );
                                 if (isLast) {
-                                  updateDraft(job.goal);
-                                  if (!res.jobs.length) onSelectThread?.(null);
-                                  input.current?.focus();
+                                  if (!res.jobs.length) {
+                                    clearDraft(draftStorageKey);
+                                    saveDraft('assistant:new', job.goal);
+                                    if (onRetractToNew) {
+                                      onRetractToNew({ draft: job.goal, attachedProjectIds: keepAttached });
+                                    } else {
+                                      updateDraft(job.goal);
+                                      onSelectThread?.(null);
+                                    }
+                                  } else {
+                                    updateDraft(job.goal);
+                                    if (keepAttached.length) setAttachedProjectIds(keepAttached);
+                                    input.current?.focus();
+                                  }
                                 }
                               } catch (err) {
                                 setError(err instanceof Error ? err.message : String(err));
@@ -1822,17 +1904,30 @@ export function AssistantView({
                           </button>
                         </div>
                       )}
-                      <header className="reply-head">
-                        <AgentIcon harness={job.assistant} model={job.model} size={30} />
-                        <strong>{assistantNames[job.assistant]}</strong>
-                        <time dateTime={job.updatedAt}>{shortTime.format(new Date(job.updatedAt))}</time>
-                        {active(job) && job.status !== 'awaiting_approval' && <LoaderCircle className="spin" size={17} />}
-                        {jobs.length > 1 && (
-                          <button className="log-toggle" onClick={() => { setInspecting(job.id); setShowInspector(true); }}>
-                            {statusLabels[job.status]}<PanelRight size={14} />
-                          </button>
-                        )}
-                      </header>
+                      {(() => {
+                        const execHarness: AssistantKind = job.plan?.kind === 'agent' ? job.plan.harness : job.assistant;
+                        const execHostId = job.plan && job.plan.kind !== 'reply' ? job.plan.hostId : hub?.hostId;
+                        const execHostName =
+                          (execHostId ? hosts.find((h) => h.hostId === execHostId)?.name : undefined) ??
+                          job.result?.hostName ??
+                          hub?.name;
+                        return (
+                          <header className="reply-head">
+                            <AgentIcon harness={execHarness} model={job.model} size={30} />
+                            <strong>
+                              {assistantNames[execHarness]}
+                              {execHostName ? <span className="reply-host"> ({execHostName})</span> : null}
+                            </strong>
+                            <time dateTime={job.updatedAt}>{shortTime.format(new Date(job.updatedAt))}</time>
+                            {active(job) && job.status !== 'awaiting_approval' && <LoaderCircle className="spin" size={17} />}
+                            {jobs.length > 1 && (
+                              <button className="log-toggle" onClick={() => { setInspecting(job.id); setShowInspector(true); }}>
+                                {statusLabels[job.status]}<PanelRight size={14} />
+                              </button>
+                            )}
+                          </header>
+                        );
+                      })()}
                       <div className="reply-body" aria-live="polite">
                         <JobReply job={job} />
                         <NativeJobLink job={job} sessions={sessions} approvals={approvals} onNative={onNative} />
@@ -2021,30 +2116,48 @@ export function AssistantView({
                   </div>
                 )}
                 <div className="composer-actions assistant-controls">
-                  <label className="model-select assistant-picker" title={'选择主控机上的助理' + (selected ? ' · ' + assistantNames[selected] : '')}>
-                    {selected && <AgentIcon harness={selected} size={18} />}
-                    <span className="control-label" aria-hidden="true">{assistantNames[selected] || '暂无助理'}</span>
-                    <select
-                      aria-label="助理"
-                      value={selected ?? ''}
-                      disabled={!available.length || submitting}
-                      onChange={(e) => {
-                        setModelMenuOpen(false);
-                        choose(e.target.value as AssistantKind);
-                      }}
-                    >
-                      {!selected && <option value="">暂无助理</option>}
-                      {selected && !harness && <option value={selected} disabled>{assistantNames[selected]} · 不可用</option>}
-                      {available.map(id => <option key={id} value={id} style={brandStyle(id)}>{assistantNames[id]}</option>)}
-                      {hub?.harnesses.filter(h => h.binaryPath && !h.available && h.kind !== selected &&
-                        Object.hasOwn(assistantNames, h.kind)).map(h => (
-                        <option key={h.kind} value={h.kind} style={brandStyle(h.kind)} disabled title={h.note}>
-                          {assistantNames[h.kind as AssistantKind]} · 未就绪
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown size={14} />
-                  </label>
+                  {(() => {
+                    const hubSuffix = hub?.name ? ` (${hub.name})` : '';
+                    return (
+                      <label
+                        className="model-select assistant-picker"
+                        title={'选择主控机上的助理' + (selected ? ` · ${assistantNames[selected]}${hubSuffix}` : '')}
+                      >
+                        {selected && <AgentIcon harness={selected} size={18} />}
+                        <span className="control-label" aria-hidden="true">
+                          {selected ? `${assistantNames[selected]}${hubSuffix}` : '暂无助理'}
+                        </span>
+                        <select
+                          aria-label="助理"
+                          value={selected ?? ''}
+                          disabled={!available.length || submitting}
+                          onChange={(e) => {
+                            setModelMenuOpen(false);
+                            choose(e.target.value as AssistantKind);
+                          }}
+                        >
+                          {!selected && <option value="">暂无助理</option>}
+                          {selected && !harness && (
+                            <option value={selected} disabled>
+                              {assistantNames[selected]}{hubSuffix} · 不可用
+                            </option>
+                          )}
+                          {available.map((id) => (
+                            <option key={id} value={id} style={brandStyle(id)}>
+                              {assistantNames[id]}{hubSuffix}
+                            </option>
+                          ))}
+                          {hub?.harnesses.filter(h => h.binaryPath && !h.available && h.kind !== selected &&
+                            Object.hasOwn(assistantNames, h.kind)).map(h => (
+                            <option key={h.kind} value={h.kind} style={brandStyle(h.kind)} disabled title={h.note}>
+                              {assistantNames[h.kind as AssistantKind]}{hubSuffix} · 未就绪
+                            </option>
+                          ))}
+                        </select>
+                        <ChevronDown size={14} />
+                      </label>
+                    );
+                  })()}
                   <div className="model-thinking-wrap" ref={modelMenuRef}>
                     <button
                       type="button"

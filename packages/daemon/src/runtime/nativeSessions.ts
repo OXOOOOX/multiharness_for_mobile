@@ -9,6 +9,7 @@ import type { AdapterTurnContext, AdapterTurnResult } from '../adapters/base.js'
 import {
   checkExternalId, isNativeKind, listGemini, listGeminiProjects, locateNativeSession, NativeAgent,
 } from '../adapters/nativeAgent.js';
+import { detectFatalAgentOutputError } from './jobRunner.js';
 import type { SqliteStore } from '../store/sqliteStore.js';
 import { isProjectPath } from './assistant.js';
 import { probeLocalCapabilities } from './capabilities.js';
@@ -527,6 +528,8 @@ export class NativeSessions {
       if (final.status !== 'completed') throw new Error(final.lastMessagePreview || '原生任务未完成。');
       const output = this.open.get(session.sessionId)?.snapshot().messages
         ?.filter(m => m.role === 'assistant').map(m => m.text).join('\n').trim();
+      const fatal = output ? detectFatalAgentOutputError(output) : null;
+      if (fatal) throw new Error(fatal);
       return { sessionId: session.sessionId, output: output || '原生会话已完成，请在会话中检查结果。' };
     } finally {
       signal.removeEventListener('abort', abort);

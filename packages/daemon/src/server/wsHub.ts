@@ -253,6 +253,7 @@ export class WsHub {
           this.spokes.get(registeredHostId)?.ws.terminate();
           this.spokes.set(registeredHostId, { ws, host: onlineHost, protocolVersion });
           this.store.upsertHost(onlineHost);
+          const merged = this.store.mergeDuplicateSpokeHosts(onlineHost, new Set(this.spokes.keys()));
           for (const s of frame.sessions) {
             if (s && ownsSession(s)) this.handler.onRemoteSessionUpdate(s);
           }
@@ -261,7 +262,18 @@ export class WsHub {
             hubHostId: this.config.hostId,
             protocolVersion: 2,
           });
-          this.broadcast({ type: 'host_update', host: onlineHost });
+          if (merged.removedHostIds.length > 0) {
+            const allHosts = this.store.listHosts().map((h) => ({
+              ...h,
+              online: h.hostId === this.config.hostId || this.hasSpoke(h.hostId),
+            }));
+            this.broadcast({ type: 'hosts_snapshot', hosts: allHosts });
+            if (merged.migratedProjectGroups.length > 0) {
+              this.broadcast({ type: 'project_groups', groups: this.store.listProjectGroups() });
+            }
+          } else {
+            this.broadcast({ type: 'host_update', host: onlineHost });
+          }
           this.handler.onHostChanged(registeredHostId, true);
         } else if (!registeredHostId || this.spokes.get(registeredHostId)?.ws !== ws) {
           ws.close(1008);

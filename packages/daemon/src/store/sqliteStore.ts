@@ -37,6 +37,18 @@ import type {
   UsageRecord,
 } from '@multiharness/protocol';
 
+function isSamePhysicalSpoke(a: HostInfo, b: HostInfo): boolean {
+  if (a.hostId === b.hostId || a.mode !== 'spoke' || b.mode !== 'spoke') return false;
+  if (a.name.trim().toLowerCase() !== b.name.trim().toLowerCase()) return false;
+  if (a.platform !== b.platform || a.arch !== b.arch) return false;
+  const ipsA = new Set((a.addresses ?? []).filter(Boolean));
+  const sharedIp = (b.addresses ?? []).some((ip) => Boolean(ip) && ipsA.has(ip));
+  const sameCpu = Boolean(a.hardware?.cpu && b.hardware?.cpu && a.hardware.cpu === b.hardware.cpu);
+  const sameCwd = Boolean(a.nativeCwd && b.nativeCwd && a.nativeCwd === b.nativeCwd);
+  const diffConnection = (a.connection ?? 'direct') !== (b.connection ?? 'direct');
+  return sharedIp || sameCpu || sameCwd || diffConnection;
+}
+
 export class SqliteStore {
   private readonly db: DatabaseSync;
 
@@ -571,6 +583,109 @@ export class SqliteStore {
         updated_at = excluded.updated_at
     `);
     stmt.run(host.hostId, JSON.stringify(host), host.lastSeenAt);
+  }
+
+  mergeDuplicateSpokeHosts(
+    incoming: HostInfo,
+    activeHostIds: Set<string> = new Set([incoming.hostId]),
+  ): { removedHostIds: string[]; migratedProjectGroups: ProjectGroup[] } {
+    if (incoming.mode !== 'spoke') {
+      return { removedHostIds: [], migratedProjectGroups: [] };
+    }
+    return this.withTransaction(() => {
+      const duplicates = this.listHosts().filter(
+        (h) => !activeHostIds.has(h.hostId) && isSamePhysicalSpoke(h, incoming),
+      );
+      if (!duplicates.length) {
+        return { removedHostIds: [], migratedProjectGroups: [] };
+      }
+      const removedIds = new Set(duplicates.map((h) => h.hostId));
+      const delHost = this.db.prepare('DELETE FROM hosts WHERE host_id = ?');
+      for (const oldId of removedIds) {
+        delHost.run(oldId);
+      }
+      const migratedProjectGroups: ProjectGroup[] = [];
+      const updateGroup = this.db.prepare('UPDATE project_groups SET payload = ? WHERE id = ?');
+      for (const group of this.listProjectGroups()) {
+        if (!group.members.some((m) => removedIds.has(m.hostId))) continue;
+        const incomingKeys = new Set(
+          group.members
+            .filter((m) => m.hostId === incoming.hostId)
+            .map((m) => directoryKey(m)),
+        );
+        const nextMembers: ProjectDirectory[] = [];
+        const seenKeys = new Set<string>();
+        for (const member of group.members) {
+          if (removedIds.has(member.hostId)) {
+            const migrated: ProjectDirectory = { ...member, hostId: incoming.hostId };
+            const key = directoryKey(migrated);
+            if (incomingKeys.has(key) || seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            nextMembers.push(migrated);
+          } else {
+            const key = directoryKey(member);
+            if (seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            nextMembers.push(member);
+          }
+        }
+        const updated: ProjectGroup = {
+          ...group,
+          members: nextMembers,
+          revision: group.revision + 1,
+        };
+        updateGroup.run(JSON.stringify(updated), updated.id);
+        migratedProjectGroups.push(updated);
+      }
+      return {
+        removedHostIds: Array.from(removedIds),
+        migratedProjectGroups,
+      };
+    });
+  }
+
+  deduplicateOfflineSpokeHosts(): { removedHostIds: string[]; migratedProjectGroups: ProjectGroup[] } {
+    const spokes = this.listHosts().filter((h) => h.mode === 'spoke');
+    if (spokes.length < 2) {
+      return { removedHostIds: [], migratedProjectGroups: [] };
+    }
+    const referencedCounts = new Map<string, number>();
+    for (const group of this.listProjectGroups()) {
+      for (const member of group.members) {
+        referencedCounts.set(member.hostId, (referencedCounts.get(member.hostId) ?? 0) + 1);
+      }
+    }
+    const visited = new Set<string>();
+    const removedHostIds: string[] = [];
+    const migratedMap = new Map<string, ProjectGroup>();
+    for (const host of spokes) {
+      if (visited.has(host.hostId)) continue;
+      const cluster = [host];
+      visited.add(host.hostId);
+      for (const candidate of spokes) {
+        if (visited.has(candidate.hostId)) continue;
+        if (cluster.some((item) => isSamePhysicalSpoke(item, candidate))) {
+          cluster.push(candidate);
+          visited.add(candidate.hostId);
+        }
+      }
+      if (cluster.length < 2) continue;
+      cluster.sort((a, b) => {
+        const refDiff = (referencedCounts.get(b.hostId) ?? 0) - (referencedCounts.get(a.hostId) ?? 0);
+        if (refDiff !== 0) return refDiff;
+        return (b.lastSeenAt ?? '').localeCompare(a.lastSeenAt ?? '');
+      });
+      const kept = cluster[0];
+      const merged = this.mergeDuplicateSpokeHosts(kept, new Set([kept.hostId]));
+      removedHostIds.push(...merged.removedHostIds);
+      for (const g of merged.migratedProjectGroups) {
+        migratedMap.set(g.id, g);
+      }
+    }
+    return {
+      removedHostIds,
+      migratedProjectGroups: Array.from(migratedMap.values()),
+    };
   }
 
   listHosts(): HostInfo[] {

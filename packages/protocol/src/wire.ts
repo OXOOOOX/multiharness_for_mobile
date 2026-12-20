@@ -51,6 +51,7 @@ export type RpcAction =
 export type ClientInboundFrame =
   | { type: 'snapshot'; snapshot: SystemSnapshot }
   | { type: 'host_update'; host: HostInfo }
+  | { type: 'hosts_snapshot'; hosts: HostInfo[] }
   | { type: 'session_update'; session: SessionSummary }
   | { type: 'session_event'; event: SessionEvent }
   | { type: 'session_events_replaced'; sessionId: string; events: SessionEvent[] }
