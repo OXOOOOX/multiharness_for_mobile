@@ -19,6 +19,26 @@ export interface SubmitJobInput {
   cwd?: string;
 }
 
+export interface ForkAssistantThreadInput {
+  sourceThreadId: string;
+  upToJobId?: string;
+  beforeJobId?: string;
+  branchLabel?: string;
+  goal?: string;
+  assistant?: AssistantKind;
+  model?: string;
+  thinking?: string;
+  mode?: AgentMode;
+  cwd?: string;
+  requestId?: string;
+}
+
+export interface RewindAssistantThreadInput {
+  threadId: string;
+  upToJobId?: string;
+  beforeJobId?: string;
+}
+
 export interface JobResult {
   hostId: string;
   hostName: string;
@@ -44,6 +64,9 @@ export interface AssistantJob extends SubmitJobInput {
   result?: JobResult;
   summary?: string;
   error?: string;
+  parentThreadId?: string;
+  forkedFromJobId?: string;
+  branchLabel?: string;
   logs: { at: string; message: string }[];
   createdAt: string;
   updatedAt: string;

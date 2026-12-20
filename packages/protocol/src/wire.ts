@@ -52,6 +52,8 @@ export type ClientInboundFrame =
   | { type: 'host_update'; host: HostInfo }
   | { type: 'session_update'; session: SessionSummary }
   | { type: 'session_event'; event: SessionEvent }
+  | { type: 'session_events_replaced'; sessionId: string; events: SessionEvent[] }
+  | { type: 'jobs_snapshot'; jobs: AssistantJob[] }
   | { type: 'approval_update'; approval: ApprovalRequest }
   | { type: 'mailbox_message'; message: MailboxMessage }
   | { type: 'task_update'; task: CollabTask }

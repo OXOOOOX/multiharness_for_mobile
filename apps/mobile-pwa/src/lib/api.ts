@@ -17,6 +17,11 @@ import type {
   EditSuggestion,
   ExecutionPlan,
   ExperimentComparison,
+  ForkAssistantThreadInput,
+  ForkSessionInput,
+  RewindAssistantThreadInput,
+  RewindSessionInput,
+  UpdateSessionInput,
   LocateResult,
   MailboxMessage,
   NativeRequest,
@@ -357,6 +362,52 @@ export class MultiHarnessApi {
       `/api/sessions/${encodeURIComponent(sessionId)}/events`,
     );
     return res.events;
+  }
+
+  async updateSession(sessionId: string, input: UpdateSessionInput): Promise<SessionSummary> {
+    const res = await this.request<{ session: SessionSummary }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}`,
+      { method: 'PATCH', body: JSON.stringify(input) },
+    );
+    return res.session;
+  }
+
+  async forkSession(
+    sessionId: string,
+    input: ForkSessionInput = {},
+  ): Promise<{ session: SessionSummary; events: SessionEvent[] }> {
+    return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  async rewindSession(
+    sessionId: string,
+    input: RewindSessionInput = {},
+  ): Promise<{ session: SessionSummary; events: SessionEvent[] }> {
+    return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/rewind`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  async forkAssistantThread(
+    input: ForkAssistantThreadInput,
+  ): Promise<{ threadId: string; jobs: AssistantJob[]; newJob?: AssistantJob }> {
+    return this.request('/api/jobs/fork', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  async rewindAssistantThread(
+    input: RewindAssistantThreadInput,
+  ): Promise<{ threadId: string; removedCount: number; jobs: AssistantJob[] }> {
+    return this.request('/api/jobs/rewind', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
   }
 
   async resolveApproval(input: ResolveApprovalInput): Promise<ApprovalRequest> {

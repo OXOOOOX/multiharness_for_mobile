@@ -176,6 +176,10 @@ function Workspace({
         case 'job_update':
           setJobs((prev) => upsertById(prev, frame.job, (j) => j.id));
           break;
+        case 'jobs_snapshot':
+          setJobs(frame.jobs);
+          setThreadId((prev) => (prev && !frame.jobs.some((j) => j.threadId === prev) ? null : prev));
+          break;
         case 'host_update':
           setHosts((prev) => upsertById(prev, frame.host, (h) => h.hostId, false));
           break;
@@ -188,6 +192,9 @@ function Workspace({
             if (list.some((e) => e.id === frame.event.id)) return prev;
             return { ...prev, [frame.event.sessionId]: [...list, frame.event] };
           });
+          break;
+        case 'session_events_replaced':
+          setEventsBySession((prev) => ({ ...prev, [frame.sessionId]: frame.events }));
           break;
         case 'approval_update':
           setApprovals((prev) => upsertById(prev, frame.approval, (a) => a.id, true));
@@ -495,6 +502,11 @@ function Workspace({
             }}
             onSubmit={handleSubmit}
             onResolve={handleResolveApproval}
+            onSelectThread={(nextThreadId) => {
+              setSeed(undefined);
+              setOrcaDraft(null);
+              setThreadId(nextThreadId);
+            }}
             onNew={() => {
               setSeed(undefined);
               setOrcaDraft(null);
@@ -570,6 +582,11 @@ function Workspace({
                 onSendPrompt={handleSendPrompt}
                 onAbort={handleAbort}
                 onResolveApproval={handleResolveApproval}
+                onSelectSession={setActiveSessionId}
+                onSessionUpdated={mergeSession}
+                onEventsReplaced={(sid, evs) =>
+                  setEventsBySession((prev) => ({ ...prev, [sid]: evs }))
+                }
               />
             )}
           </ProjectSessions>

@@ -252,6 +252,21 @@ export class SqliteStore {
     return rows.map(row => JSON.parse(String(row.payload)));
   }
 
+  listThreadJobsChronological(threadId: string): AssistantJob[] {
+    const rows = this.db
+      .prepare('SELECT payload FROM assistant_jobs WHERE thread_id = ? ORDER BY rowid ASC')
+      .all(threadId);
+    return rows.map(row => JSON.parse(String(row.payload)));
+  }
+
+  deleteJobsByIds(ids: string[]): void {
+    if (!ids.length) return;
+    this.withTransaction(() => {
+      const del = this.db.prepare('DELETE FROM assistant_jobs WHERE id = ?');
+      for (const id of ids) del.run(id);
+    });
+  }
+
   getExecution(id: string): JobExecution | undefined {
     const row = this.db.prepare('SELECT payload FROM executions WHERE id=?').get(id);
     return row ? JSON.parse(String(row.payload)) : undefined;
@@ -471,6 +486,18 @@ export class SqliteStore {
       .prepare('SELECT payload FROM events WHERE session_id = ? ORDER BY seq ASC LIMIT ?')
       .all(sessionId, limit) as Array<{ payload: string }>;
     return rows.map((r) => JSON.parse(r.payload) as SessionEvent);
+  }
+
+  replaceSessionEvents(sessionId: string, events: SessionEvent[]): void {
+    this.withTransaction(() => {
+      this.db.prepare('DELETE FROM events WHERE session_id = ?').run(sessionId);
+      const ins = this.db.prepare(
+        'INSERT INTO events (event_id, session_id, ts, payload) VALUES (?, ?, ?, ?)',
+      );
+      for (const event of events) {
+        ins.run(event.id, sessionId, event.ts, JSON.stringify(event));
+      }
+    });
   }
 
   upsertApproval(approval: ApprovalRequest): void {

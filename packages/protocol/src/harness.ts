@@ -99,6 +99,10 @@ export interface SessionSummary {
   role?: string;
   lastMessagePreview?: string;
   latestDiff?: string;
+  parentSessionId?: string;
+  forkedFromEventId?: string;
+  branchLabel?: string;
+  rewindCount?: number;
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
@@ -118,4 +122,22 @@ export interface CreateSessionInput {
   requireApprovalBeforeApply?: boolean;
   taskId?: string;
   role?: string;
+}
+
+export interface UpdateSessionInput {
+  title?: string;
+  branchLabel?: string;
+}
+
+export interface ForkSessionInput {
+  upToEventId?: string;
+  title?: string;
+  branchLabel?: string;
+  prompt?: string;
+}
+
+export interface RewindSessionInput {
+  upToEventId?: string;
+  beforeEventId?: string;
+  prompt?: string;
 }

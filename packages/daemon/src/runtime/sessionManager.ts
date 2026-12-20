@@ -4,11 +4,14 @@ import path from 'node:path';
 import type {
   AgentAddress,
   CreateSessionInput,
+  ForkSessionInput,
   HostInfo,
+  RewindSessionInput,
   SessionEvent,
   SessionEventPayload,
   SessionStatus,
   SessionSummary,
+  UpdateSessionInput,
   UsageRecord,
 } from '@multiharness/protocol';
 import type { AdapterTurnContext } from '../adapters/base.js';
@@ -27,6 +30,7 @@ interface TurnQueue {
 export interface SessionManagerHooks {
   onSessionUpdate?: (session: SessionSummary) => void;
   onSessionEvent?: (event: SessionEvent) => void;
+  onSessionEventsReplaced?: (sessionId: string, events: SessionEvent[]) => void;
   onUsageRecorded?: (usage: UsageRecord) => void;
 }
 
@@ -210,6 +214,174 @@ export class SessionManager {
     this.emitSession(updated);
     this.emitEvent(updated, { type: 'status', status: 'aborted', reason: 'User aborted session' });
     return updated;
+  }
+
+  updateSession(sessionId: string, input: UpdateSessionInput): SessionSummary {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    const next: SessionSummary = { ...session };
+    if (input.title !== undefined) {
+      const title = String(input.title).trim();
+      if (!title || title.length > 160) throw new Error('会话标题需为 1–160 个字符。');
+      next.title = title;
+    }
+    if (input.branchLabel !== undefined) {
+      const label = String(input.branchLabel).trim();
+      if (label.length > 60) throw new Error('分支标签不能超过 60 个字符。');
+      next.branchLabel = label || undefined;
+    }
+    next.updatedAt = new Date().toISOString();
+    this.emitSession(next);
+    return next;
+  }
+
+  async forkSession(
+    sessionId: string,
+    input: ForkSessionInput = {},
+  ): Promise<{ session: SessionSummary; events: SessionEvent[] }> {
+    if (this.closing) throw new Error('Daemon shutting down');
+    const source = this.getSession(sessionId);
+    if (!source) throw new Error(`Session not found: ${sessionId}`);
+
+    const sourceEvents = this.store.listSessionEvents(sessionId);
+    let copiedSource = sourceEvents;
+    if (input.upToEventId) {
+      const idx = sourceEvents.findIndex((e) => e.id === input.upToEventId);
+      if (idx < 0) throw new Error('未找到指定的分支点事件。');
+      copiedSource = sourceEvents.slice(0, idx + 1);
+    }
+
+    const newSessionId = `ses_${crypto.randomUUID().slice(0, 12)}`;
+    const now = new Date().toISOString();
+    const address: AgentAddress = {
+      hostId: this.hostId,
+      harness: source.harness,
+      sessionId: newSessionId,
+    };
+    const branchLabel = input.branchLabel?.trim() || '分支';
+    if (branchLabel.length > 60) throw new Error('分支标签不能超过 60 个字符。');
+
+    // Never inherit externalSessionId or native lock so branching never mutates external threads.
+    const created: SessionSummary = {
+      sessionId: newSessionId,
+      hostId: source.hostId,
+      harness: source.harness,
+      remoteAgentId: source.remoteAgentId,
+      address,
+      title: input.title?.trim() || `${source.title} · 分支`,
+      cwd: source.cwd,
+      worktreePath: source.worktreePath,
+      branchName: source.branchName,
+      model: source.model,
+      status: 'idle',
+      requireApprovalBeforeApply: source.requireApprovalBeforeApply,
+      taskId: source.taskId,
+      role: source.role,
+      parentSessionId: source.sessionId,
+      forkedFromEventId: copiedSource.at(-1)?.id,
+      branchLabel,
+      lastMessagePreview: source.lastMessagePreview,
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const clonedEvents: SessionEvent[] = copiedSource.map((ev) => ({
+      ...ev,
+      id: `evt_${crypto.randomUUID().slice(0, 12)}`,
+      sessionId: newSessionId,
+      address,
+    }));
+    clonedEvents.push({
+      id: `evt_${crypto.randomUUID().slice(0, 12)}`,
+      sessionId: newSessionId,
+      address,
+      ts: now,
+      type: 'chunk',
+      role: 'system',
+      text: `[Branch] 分支自 ${source.title} (${source.sessionId})\n`,
+    });
+
+    this.store.replaceSessionEvents(newSessionId, clonedEvents);
+    this.emitSession(created);
+    this.hooks.onSessionEventsReplaced?.(newSessionId, clonedEvents);
+
+    if (input.prompt?.trim()) {
+      this.enqueueTurn(newSessionId, input.prompt.trim());
+    }
+    return {
+      session: this.store.getSession(newSessionId) ?? created,
+      events: this.store.listSessionEvents(newSessionId),
+    };
+  }
+
+  async rewindSession(
+    sessionId: string,
+    input: RewindSessionInput = {},
+  ): Promise<{ session: SessionSummary; events: SessionEvent[] }> {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    if (
+      this.sessionQueues.has(sessionId) ||
+      session.status === 'running' ||
+      session.status === 'awaiting_approval'
+    ) {
+      throw new Error('会话正在执行或等待审批，请先中止后再回退。');
+    }
+    if (session.native) {
+      throw new Error('原生外部会话不支持直接回退原端历史，请使用「从此处分支」创建新分支。');
+    }
+
+    const events = this.store.listSessionEvents(sessionId);
+    let kept: SessionEvent[];
+    if (input.beforeEventId) {
+      const idx = events.findIndex((e) => e.id === input.beforeEventId);
+      if (idx < 0) throw new Error('未找到指定的回退起点事件。');
+      kept = events.slice(0, idx);
+    } else if (input.upToEventId) {
+      const idx = events.findIndex((e) => e.id === input.upToEventId);
+      if (idx < 0) throw new Error('未找到指定的回退目标事件。');
+      kept = events.slice(0, idx + 1);
+    } else {
+      let lastPromptIdx = -1;
+      for (let i = events.length - 1; i >= 0; i--) {
+        const ev = events[i];
+        if (ev.type === 'chunk' && ev.role === 'system' && ev.text.startsWith('[Prompt] ')) {
+          lastPromptIdx = i;
+          break;
+        }
+      }
+      if (lastPromptIdx < 0) throw new Error('没有可回退的对话轮次。');
+      kept = events.slice(0, lastPromptIdx);
+    }
+
+    const lastChunk = [...kept].reverse().find((ev) => ev.type === 'chunk');
+    const preview =
+      lastChunk && lastChunk.type === 'chunk'
+        ? lastChunk.text.replace(/^\[Prompt\]\s*/, '').slice(0, 140)
+        : undefined;
+
+    this.store.replaceSessionEvents(sessionId, kept);
+    const updated: SessionSummary = {
+      ...session,
+      externalSessionId: undefined,
+      status: 'idle',
+      rewindCount: (session.rewindCount ?? 0) + 1,
+      lastMessagePreview: preview,
+      updatedAt: new Date().toISOString(),
+    };
+    this.emitSession(updated);
+    this.hooks.onSessionEventsReplaced?.(sessionId, kept);
+
+    if (input.prompt?.trim()) {
+      this.enqueueTurn(sessionId, input.prompt.trim());
+    }
+    return {
+      session: this.store.getSession(sessionId) ?? updated,
+      events: this.store.listSessionEvents(sessionId),
+    };
   }
 
   async waitForIdle(sessionId: string): Promise<SessionSummary | null> {

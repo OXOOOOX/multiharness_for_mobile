@@ -1,7 +1,15 @@
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type {
-  AssistantJob, AssistantPlan, HostInfo, JobDispatch, JobExecution, JobStatus, SubmitJobInput,
+  AssistantJob,
+  AssistantPlan,
+  ForkAssistantThreadInput,
+  HostInfo,
+  JobDispatch,
+  JobExecution,
+  JobStatus,
+  RewindAssistantThreadInput,
+  SubmitJobInput,
 } from '@multiharness/protocol';
 import type { ApprovalGate } from './approvalGate.js';
 import type { SqliteStore } from '../store/sqliteStore.js';
@@ -14,6 +22,7 @@ interface CoordinatorDeps {
   approvals: ApprovalGate;
   hosts: () => HostInfo[];
   publish: (job: AssistantJob) => void;
+  publishAll?: (jobs: AssistantJob[]) => void;
   dispatch: (job: AssistantJob, queryOnly: boolean) => Promise<JobExecution | undefined>;
   plan?: typeof planAssistant;
   resolveAntigravityContext?: (goal: string, history: string[]) => AntigravityAssistantContext;
@@ -135,6 +144,133 @@ export class JobCoordinator {
       }
     }));
     return job;
+  }
+
+  forkThread(input: ForkAssistantThreadInput): { threadId: string; jobs: AssistantJob[]; newJob?: AssistantJob } {
+    const all = this.deps.store.listThreadJobsChronological(input.sourceThreadId);
+    if (!all.length) throw new Error('未找到源对话。');
+
+    let prefix = all;
+    if (input.beforeJobId) {
+      const idx = all.findIndex((j) => j.id === input.beforeJobId);
+      if (idx < 0) throw new Error('未找到指定的分支起点消息。');
+      prefix = all.slice(0, idx);
+    } else if (input.upToJobId) {
+      const idx = all.findIndex((j) => j.id === input.upToJobId);
+      if (idx < 0) throw new Error('未找到指定的分支终点消息。');
+      prefix = all.slice(0, idx + 1);
+    }
+
+    if (prefix.some((j) => !terminal.has(j.status))) {
+      throw new Error('所选分支点包含尚未结束的任务，请等待完成后再分支。');
+    }
+
+    const branchLabel = input.branchLabel?.trim() || '分支';
+    if (branchLabel.length > 60) throw new Error('分支标签不能超过 60 个字符。');
+    const anchorJob = prefix.at(-1) ?? all[0];
+    const forkedFromJobId = input.beforeJobId ?? input.upToJobId ?? prefix.at(-1)?.id;
+    const goal = input.goal?.trim();
+
+    if (prefix.length === 0) {
+      if (!goal) throw new Error('分支起点前没有历史消息，请提供新的提问内容。');
+      const created = this.submit({
+        requestId: input.requestId || `br_${crypto.randomUUID().slice(0, 10)}`,
+        goal,
+        assistant: input.assistant ?? anchorJob.assistant,
+        model: input.model,
+        thinking: input.thinking,
+        mode: input.mode ?? 'auto',
+        cwd: input.cwd,
+      });
+      const tagged: AssistantJob = {
+        ...created,
+        parentThreadId: input.sourceThreadId,
+        forkedFromJobId,
+        branchLabel,
+      };
+      this.deps.store.saveJob(tagged);
+      this.deps.publishAll?.(this.deps.store.listJobs());
+      return {
+        threadId: tagged.threadId,
+        jobs: this.deps.store.listThreadJobsChronological(tagged.threadId),
+        newJob: tagged,
+      };
+    }
+
+    const newThreadId = `job_br_${crypto.randomUUID().slice(0, 10)}`;
+    for (const orig of prefix) {
+      const cloned: AssistantJob = {
+        ...orig,
+        id: `job_b_${crypto.randomUUID().slice(0, 10)}`,
+        threadId: newThreadId,
+        parentThreadId: input.sourceThreadId,
+        forkedFromJobId,
+        branchLabel,
+        approvalId: undefined,
+      };
+      this.deps.store.saveJob(cloned);
+    }
+
+    let newJob: AssistantJob | undefined;
+    if (goal) {
+      const submitted = this.submit({
+        requestId: input.requestId || `br_${crypto.randomUUID().slice(0, 10)}`,
+        threadId: newThreadId,
+        goal,
+        assistant: input.assistant ?? anchorJob.assistant,
+        model: input.model,
+        thinking: input.thinking,
+        mode: input.mode ?? 'auto',
+        cwd: input.cwd,
+      });
+      newJob = {
+        ...submitted,
+        parentThreadId: input.sourceThreadId,
+        forkedFromJobId,
+        branchLabel,
+      };
+      this.deps.store.saveJob(newJob);
+    }
+
+    this.deps.publishAll?.(this.deps.store.listJobs());
+    return {
+      threadId: newThreadId,
+      jobs: this.deps.store.listThreadJobsChronological(newThreadId),
+      ...(newJob ? { newJob } : {}),
+    };
+  }
+
+  rewindThread(input: RewindAssistantThreadInput): { threadId: string; removedCount: number; jobs: AssistantJob[] } {
+    const all = this.deps.store.listThreadJobsChronological(input.threadId);
+    if (!all.length) throw new Error('未找到指定对话。');
+
+    let cutIndex: number;
+    if (input.beforeJobId) {
+      cutIndex = all.findIndex((j) => j.id === input.beforeJobId);
+      if (cutIndex < 0) throw new Error('未找到指定的回退起点消息。');
+    } else if (input.upToJobId) {
+      const idx = all.findIndex((j) => j.id === input.upToJobId);
+      if (idx < 0) throw new Error('未找到指定的回退目标消息。');
+      cutIndex = idx + 1;
+    } else {
+      cutIndex = all.length - 1;
+    }
+
+    const removed = all.slice(cutIndex);
+    if (!removed.length) {
+      return { threadId: input.threadId, removedCount: 0, jobs: all };
+    }
+    if (removed.some((j) => !terminal.has(j.status))) {
+      throw new Error('无法回退仍在执行或等待审批的任务，请先处理后再试。');
+    }
+
+    this.deps.store.deleteJobsByIds(removed.map((j) => j.id));
+    this.deps.publishAll?.(this.deps.store.listJobs());
+    return {
+      threadId: input.threadId,
+      removedCount: removed.length,
+      jobs: this.deps.store.listThreadJobsChronological(input.threadId),
+    };
   }
 
   private async prepare(job: AssistantJob, hosts: HostInfo[], history: string[]): Promise<void> {

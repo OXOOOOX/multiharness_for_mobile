@@ -16,8 +16,11 @@ import {
   Check,
   Copy,
   ExternalLink,
+  GitBranch,
   Pause,
+  Pencil,
   Play,
+  RotateCcw,
   Send,
   ShieldAlert,
   Square,
@@ -38,6 +41,9 @@ interface SessionDetailProps {
   onSendPrompt: (sessionId: string, prompt: string) => Promise<void>;
   onAbort: (sessionId: string) => Promise<void>;
   onResolveApproval: (input: ResolveApprovalInput) => Promise<void>;
+  onSelectSession?: (sessionId: string) => void;
+  onSessionUpdated?: (session: SessionSummary) => void;
+  onEventsReplaced?: (sessionId: string, events: SessionEvent[]) => void;
 }
 
 function renderPatchLines(patch: string) {
@@ -132,6 +138,9 @@ export function SessionDetail({
   onSendPrompt,
   onAbort,
   onResolveApproval,
+  onSelectSession,
+  onSessionUpdated,
+  onEventsReplaced,
 }: SessionDetailProps) {
   const draftKey = useMemo(() => `session:${session.sessionId}`, [session.sessionId]);
   const [promptText, setPromptText] = useState(() => loadDraft(draftKey));
@@ -140,8 +149,19 @@ export function SessionDetail({
   const [locateInfo, setLocateInfo] = useState<LocateResult | null>(null);
   const [copiedLocate, setCopiedLocate] = useState(false);
   const [hasNewEvents, setHasNewEvents] = useState(false);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState(session.title);
+  const [editingEventId, setEditingEventId] = useState<string | null>(null);
+  const [eventPromptDraft, setEventPromptDraft] = useState('');
+  const [mutating, setMutating] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
   const isAtBottomRef = useRef(true);
+
+  useEffect(() => {
+    setTitleDraft(session.title);
+    setEditingTitle(false);
+    setEditingEventId(null);
+  }, [session.sessionId, session.title]);
 
   useEffect(() => {
     setPromptText(loadDraft(draftKey));
@@ -273,6 +293,32 @@ export function SessionDetail({
               {observationModeLabels[mode]}
             </span>
             <span className={`badge ${session.status}`}>{session.status}</span>
+            {api && (
+              <button
+                className="btn"
+                type="button"
+                disabled={mutating}
+                style={{ minHeight: 34, padding: '4px 10px' }}
+                title="从当前会话创建独立分支（不修改原会话）"
+                onClick={async () => {
+                  setMutating(true);
+                  setError('');
+                  try {
+                    const res = await api.forkSession(session.sessionId, {});
+                    onSessionUpdated?.(res.session);
+                    onEventsReplaced?.(res.session.sessionId, res.events);
+                    onSelectSession?.(res.session.sessionId);
+                  } catch (err) {
+                    report(err);
+                  } finally {
+                    setMutating(false);
+                  }
+                }}
+              >
+                <GitBranch size={13} />
+                <span>分支会话</span>
+              </button>
+            )}
             <button className="btn" type="button" style={{ minHeight: 34, padding: '4px 10px' }} onClick={() => void handleLocate()}>
               <ExternalLink size={13} />
               <span>在原端打开</span>
@@ -297,7 +343,66 @@ export function SessionDetail({
           </div>
         </div>
 
-        <div className="title-sm">{session.title}</div>
+        {editingTitle && api ? (
+          <form
+            className="row-gap"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!titleDraft.trim() || mutating) return;
+              setMutating(true);
+              setError('');
+              try {
+                const updated = await api.updateSession(session.sessionId, { title: titleDraft.trim() });
+                onSessionUpdated?.(updated);
+                setEditingTitle(false);
+              } catch (err) {
+                report(err);
+              } finally {
+                setMutating(false);
+              }
+            }}
+          >
+            <input
+              className="input"
+              value={titleDraft}
+              maxLength={160}
+              onChange={(e) => setTitleDraft(e.target.value)}
+              style={{ flex: 1, minHeight: 32 }}
+            />
+            <button className="btn primary" type="submit" disabled={mutating || !titleDraft.trim()} style={{ minHeight: 32, padding: '2px 10px' }}>保存</button>
+            <button className="btn" type="button" disabled={mutating} onClick={() => { setTitleDraft(session.title); setEditingTitle(false); }} style={{ minHeight: 32, padding: '2px 10px' }}>取消</button>
+          </form>
+        ) : (
+          <div className="row-gap">
+            <div className="title-sm">{session.title}</div>
+            {api && (
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="重命名会话"
+                title="重命名会话"
+                style={{ width: 28, height: 28 }}
+                onClick={() => setEditingTitle(true)}
+              >
+                <Pencil size={13} />
+              </button>
+            )}
+            {session.branchLabel && <span className="badge accent">{session.branchLabel}</span>}
+            {session.parentSessionId && (
+              <button
+                type="button"
+                className="branch-chip"
+                onClick={() => onSelectSession?.(session.parentSessionId!)}
+              >
+                <GitBranch size={12} />
+                <span>来自 {session.parentSessionId.slice(0, 12)}</span>
+              </button>
+            )}
+            {(session.rewindCount ?? 0) > 0 && (
+              <span className="badge warn">已回退 {session.rewindCount} 次</span>
+            )}
+          </div>
+        )}
         <div className="muted mono" style={{ marginTop: 4 }}>
           {formatAddress(session.address)} · {session.worktreePath || session.cwd}
           {lastSuccessAt && ` · 同步 ${new Date(lastSuccessAt).toLocaleTimeString('zh-CN')}`}
@@ -328,16 +433,149 @@ export function SessionDetail({
         onScroll={handleScroll}
         style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: '55dvh', overflowY: 'auto' }}
       >
-        {events.map((ev) => {
+        {events.map((ev, evIdx) => {
           if (ev.type === 'chunk') {
+            const isPromptEvent = ev.role === 'system' && ev.text.startsWith('[Prompt] ');
+            const rawPrompt = isPromptEvent ? ev.text.replace(/^\[Prompt\]\s*/, '').replace(/\n$/, '') : '';
+            const isEditingThis = editingEventId === ev.id;
+            const prevEventId = evIdx > 0 ? events[evIdx - 1].id : undefined;
+            let turnEndEventId = ev.id;
+            if (isPromptEvent) {
+              for (let j = evIdx + 1; j < events.length; j++) {
+                const nxt = events[j];
+                if (nxt.type === 'chunk' && nxt.role === 'system' && nxt.text.startsWith('[Prompt] ')) break;
+                turnEndEventId = nxt.id;
+              }
+            }
+            const busySession = session.status === 'running' || session.status === 'awaiting_approval';
             return (
               <div key={ev.id} className="card" style={{ padding: '10px 12px' }}>
-                <div className="muted" style={{ marginBottom: 4, fontWeight: 600 }}>
-                  {ev.role === 'system' ? '指令' : ev.role === 'stderr' ? 'STDERR' : '输出'}
+                <div className="row-gap" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
+                  <div className="muted" style={{ fontWeight: 600 }}>
+                    {ev.role === 'system' ? '指令' : ev.role === 'stderr' ? 'STDERR' : '输出'}
+                  </div>
+                  {api && isPromptEvent && !isEditingThis && (
+                    <div className="row-gap" style={{ gap: 4 }}>
+                      <button
+                        type="button"
+                        className="turn-action-btn"
+                        disabled={mutating}
+                        onClick={() => {
+                          setEditingEventId(ev.id);
+                          setEventPromptDraft(rawPrompt);
+                        }}
+                      >
+                        <Pencil size={12} />
+                        <span>编辑并分支</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="turn-action-btn"
+                        disabled={mutating}
+                        title="保留至本轮结束并新建分支"
+                        onClick={async () => {
+                          setMutating(true);
+                          setError('');
+                          try {
+                            const res = await api.forkSession(session.sessionId, { upToEventId: turnEndEventId });
+                            onSessionUpdated?.(res.session);
+                            onEventsReplaced?.(res.session.sessionId, res.events);
+                            onSelectSession?.(res.session.sessionId);
+                          } catch (err) {
+                            report(err);
+                          } finally {
+                            setMutating(false);
+                          }
+                        }}
+                      >
+                        <GitBranch size={12} />
+                        <span>从此处分支</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="turn-action-btn"
+                        disabled={mutating || busySession || Boolean(session.native)}
+                        title={
+                          session.native
+                            ? '原生外部会话不支持回退原端历史，请改用分支'
+                            : busySession
+                              ? '会话执行中，请先中止'
+                              : '回退到本轮之前并将指令放回输入框'
+                        }
+                        onClick={async () => {
+                          setMutating(true);
+                          setError('');
+                          try {
+                            const res = await api.rewindSession(session.sessionId, { beforeEventId: ev.id });
+                            onSessionUpdated?.(res.session);
+                            onEventsReplaced?.(res.session.sessionId, res.events);
+                            updatePrompt(rawPrompt);
+                          } catch (err) {
+                            report(err);
+                          } finally {
+                            setMutating(false);
+                          }
+                        }}
+                      >
+                        <RotateCcw size={12} />
+                        <span>回退至此</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
-                <div className="mono" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 13 }}>
-                  {ev.text}
-                </div>
+                {isEditingThis ? (
+                  <div className="turn-edit-box">
+                    <textarea
+                      className="textarea"
+                      rows={3}
+                      value={eventPromptDraft}
+                      onChange={(e) => setEventPromptDraft(e.target.value)}
+                      disabled={mutating}
+                    />
+                    <div className="row-gap" style={{ justifyContent: 'flex-end', marginTop: 6 }}>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ minHeight: 28, padding: '2px 8px', fontSize: 12 }}
+                        onClick={() => setEditingEventId(null)}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="btn primary"
+                        style={{ minHeight: 28, padding: '2px 8px', fontSize: 12 }}
+                        disabled={mutating || !eventPromptDraft.trim()}
+                        onClick={async () => {
+                          if (!api) return;
+                          setMutating(true);
+                          setError('');
+                          try {
+                            const res = await api.forkSession(session.sessionId, {
+                              upToEventId: prevEventId,
+                              prompt: eventPromptDraft.trim(),
+                            });
+                            setEditingEventId(null);
+                            onSessionUpdated?.(res.session);
+                            onEventsReplaced?.(res.session.sessionId, res.events);
+                            onSelectSession?.(res.session.sessionId);
+                          } catch (err) {
+                            report(err);
+                          } finally {
+                            setMutating(false);
+                          }
+                        }}
+                      >
+                        <GitBranch size={12} />
+                        <span>创建分支并发送</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mono" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 13 }}>
+                    {ev.text}
+                  </div>
+                )}
               </div>
             );
           }

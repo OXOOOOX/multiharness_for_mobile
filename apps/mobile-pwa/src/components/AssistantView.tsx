@@ -30,10 +30,13 @@ import {
   EyeOff,
   FlaskConical,
   Folder,
+  GitBranch,
   Layers,
   LoaderCircle,
   PanelRight,
+  Pencil,
   Plus,
+  RotateCcw,
   Route,
   ShieldCheck,
   Square,
@@ -179,6 +182,7 @@ interface AssistantProps {
   onResolve: (input: ResolveApprovalInput) => Promise<void>;
   onPlanUpdated?: (plan: ExecutionPlan) => void;
   onExperimentUpdated?: (exp: ExperimentComparison) => void;
+  onSelectThread?: (threadId: string | null) => void;
   onNew: () => void;
   sessions: SessionSummary[];
   onNative: (job: AssistantJob, session?: SessionSummary) => void;
@@ -874,6 +878,7 @@ export function AssistantView({
   onResolve,
   onPlanUpdated,
   onExperimentUpdated,
+  onSelectThread,
   onNew,
   sessions,
   onNative,
@@ -886,6 +891,10 @@ export function AssistantView({
   const [mode, setMode] = useState<AgentMode>(seed ? 'native' : latest?.mode ?? 'auto');
   const [strictNoTrace, setStrictNoTrace] = useState(false);
   const [cwd, setCwd] = useState(orcaDraft?.cwd ?? seed?.cwd ?? latest?.cwd ?? '');
+  const [editingJobId, setEditingJobId] = useState<string | null>(null);
+  const [editedGoal, setEditedGoal] = useState('');
+  const [turnBusyId, setTurnBusyId] = useState<string | null>(null);
+  const parentThreadId = jobs.find((j) => j.parentThreadId)?.parentThreadId;
 
   const draftStorageKey = useMemo(
     () => `assistant:${latest?.threadId ?? 'new'}`,
@@ -1129,6 +1138,7 @@ export function AssistantView({
             setMode('auto');
             setCwd('');
             setError('');
+            setEditingJobId(null);
             retry.current = null;
             input.current?.focus();
           }}>
@@ -1334,12 +1344,193 @@ export function AssistantView({
                 </div>
               ) : (
                 <div className="chat-content">
-                  {jobs.map((job) => (
+                  {parentThreadId && onSelectThread && (
+                    <div className="branch-chip-row">
+                      <button
+                        type="button"
+                        className="branch-chip"
+                        onClick={() => onSelectThread(parentThreadId)}
+                        title="返回原对话"
+                      >
+                        <GitBranch size={13} />
+                        <span>分支自原对话</span>
+                      </button>
+                    </div>
+                  )}
+                  {jobs.map((job, idx) => {
+                    const isEditing = editingJobId === job.id;
+                    const isTurnBusy = turnBusyId === job.id;
+                    const canMutateTurn = Boolean(api && !active(job) && !busy && !submitting && !isTurnBusy);
+                    const isLast = idx === jobs.length - 1;
+                    return (
                     <article className="turn" key={job.id}>
-                      <div className="question">
-                        <div className="job-text">{job.goal}</div>
-                        <time dateTime={job.createdAt}>{shortTime.format(new Date(job.createdAt))}</time>
-                      </div>
+                      {isEditing ? (
+                        <div className="turn-edit-box">
+                          <textarea
+                            className="textarea"
+                            rows={3}
+                            maxLength={16000}
+                            value={editedGoal}
+                            onChange={(e) => setEditedGoal(e.target.value)}
+                            disabled={isTurnBusy}
+                          />
+                          <div className="row-gap" style={{ justifyContent: 'flex-end', marginTop: 6 }}>
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ minHeight: 30, padding: '3px 9px', fontSize: 12 }}
+                              disabled={isTurnBusy}
+                              onClick={() => setEditingJobId(null)}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ minHeight: 30, padding: '3px 9px', fontSize: 12 }}
+                              disabled={isTurnBusy || !editedGoal.trim()}
+                              onClick={async () => {
+                                if (!api || !editedGoal.trim()) return;
+                                setTurnBusyId(job.id);
+                                setError('');
+                                try {
+                                  const res = await api.rewindAssistantThread({
+                                    threadId: job.threadId,
+                                    beforeJobId: job.id,
+                                  });
+                                  setEditingJobId(null);
+                                  await onSubmit({
+                                    requestId: newRequestId(),
+                                    ...(res.jobs.length > 0 ? { threadId: job.threadId } : {}),
+                                    goal: editedGoal.trim(),
+                                    assistant: selected,
+                                    model: model || undefined,
+                                    thinking: thinking || undefined,
+                                    mode,
+                                    cwd: mode === 'native' ? cwd.trim() || undefined : undefined,
+                                  });
+                                } catch (err) {
+                                  setError(err instanceof Error ? err.message : String(err));
+                                } finally {
+                                  setTurnBusyId(null);
+                                }
+                              }}
+                            >
+                              <RotateCcw size={13} />
+                              <span>回退并重发</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn primary"
+                              style={{ minHeight: 30, padding: '3px 9px', fontSize: 12 }}
+                              disabled={isTurnBusy || !editedGoal.trim()}
+                              onClick={async () => {
+                                if (!api || !editedGoal.trim()) return;
+                                setTurnBusyId(job.id);
+                                setError('');
+                                try {
+                                  const res = await api.forkAssistantThread({
+                                    sourceThreadId: job.threadId,
+                                    beforeJobId: job.id,
+                                    goal: editedGoal.trim(),
+                                    assistant: selected,
+                                    model: model || undefined,
+                                    thinking: thinking || undefined,
+                                    mode,
+                                    cwd: mode === 'native' ? cwd.trim() || undefined : undefined,
+                                  });
+                                  setEditingJobId(null);
+                                  onSelectThread?.(res.threadId);
+                                } catch (err) {
+                                  setError(err instanceof Error ? err.message : String(err));
+                                } finally {
+                                  setTurnBusyId(null);
+                                }
+                              }}
+                            >
+                              <GitBranch size={13} />
+                              <span>编辑并分支</span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="question">
+                          <div className="job-text">{job.goal}</div>
+                          <time dateTime={job.createdAt}>{shortTime.format(new Date(job.createdAt))}</time>
+                        </div>
+                      )}
+                      {api && !isEditing && !active(job) && (
+                        <div className="turn-actions">
+                          <button
+                            type="button"
+                            className="turn-action-btn"
+                            disabled={!canMutateTurn}
+                            title="编辑此轮提问（可选择分支或回退重发）"
+                            onClick={() => {
+                              setEditingJobId(job.id);
+                              setEditedGoal(job.goal);
+                            }}
+                          >
+                            <Pencil size={12} />
+                            <span>编辑</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="turn-action-btn"
+                            disabled={!canMutateTurn}
+                            title="保留至本轮并创建新对话分支"
+                            onClick={async () => {
+                              if (!api) return;
+                              setTurnBusyId(job.id);
+                              setError('');
+                              try {
+                                const res = await api.forkAssistantThread({
+                                  sourceThreadId: job.threadId,
+                                  upToJobId: job.id,
+                                });
+                                onSelectThread?.(res.threadId);
+                              } catch (err) {
+                                setError(err instanceof Error ? err.message : String(err));
+                              } finally {
+                                setTurnBusyId(null);
+                              }
+                            }}
+                          >
+                            <GitBranch size={12} />
+                            <span>从此处分支</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="turn-action-btn"
+                            disabled={!canMutateTurn}
+                            title={isLast ? '撤回最后一轮并放回输入框重新编辑' : '回退到此轮结束并移除后续轮次'}
+                            onClick={async () => {
+                              if (!api) return;
+                              setTurnBusyId(job.id);
+                              setError('');
+                              try {
+                                const res = await api.rewindAssistantThread(
+                                  isLast
+                                    ? { threadId: job.threadId, beforeJobId: job.id }
+                                    : { threadId: job.threadId, upToJobId: job.id },
+                                );
+                                if (isLast) {
+                                  updateDraft(job.goal);
+                                  if (!res.jobs.length) onSelectThread?.(null);
+                                  input.current?.focus();
+                                }
+                              } catch (err) {
+                                setError(err instanceof Error ? err.message : String(err));
+                              } finally {
+                                setTurnBusyId(null);
+                              }
+                            }}
+                          >
+                            <RotateCcw size={12} />
+                            <span>{isLast ? '撤回重编' : '回退至此'}</span>
+                          </button>
+                        </div>
+                      )}
                       <header className="reply-head">
                         <AgentIcon harness={job.assistant} model={job.model} size={30} />
                         <strong>{assistantNames[job.assistant]}</strong>
@@ -1365,7 +1556,8 @@ export function AssistantView({
                         )}
                       </div>
                     </article>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

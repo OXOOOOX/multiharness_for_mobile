@@ -220,6 +220,7 @@ export async function createDaemon(
     approvals: approvalGate,
     hosts: listHosts,
     publish: job => wsHub?.broadcast({ type: 'job_update', job }),
+    publishAll: jobs => wsHub?.broadcast({ type: 'jobs_snapshot', jobs }),
     dispatch: async (job, queryOnly) => {
       const { id, plan } = job;
       if (!plan || plan.kind === 'reply') throw new RejectedDispatch('缺少派工计划。');
@@ -278,6 +279,9 @@ export async function createDaemon(
           wsHub?.broadcast({ type: 'usage_update', usage: store.getUsageAggregate() });
         }
         remoteBridge?.send({ type: 'session_event', event });
+      },
+      onSessionEventsReplaced: (sessionId, events) => {
+        wsHub?.broadcast({ type: 'session_events_replaced', sessionId, events });
       },
     },
     initialHost, config.nativeRoot,
@@ -922,6 +926,32 @@ export async function createDaemon(
       createSession: dispatchCreateSession,
       sendPrompt: dispatchSendPrompt,
       abortSession: dispatchAbortSession,
+      updateSession: (sessionId, input) => {
+        const existing = store.getSession(sessionId);
+        if (!existing) throw new Error(`Session not found: ${sessionId}`);
+        if (existing.hostId !== config.hostId) {
+          throw new Error('暂仅支持在所属主控机编辑本地会话标题。');
+        }
+        return sessionManager.updateSession(sessionId, input);
+      },
+      forkSession: async (sessionId, input) => {
+        const existing = store.getSession(sessionId);
+        if (!existing) throw new Error(`Session not found: ${sessionId}`);
+        if (existing.hostId !== config.hostId) {
+          throw new Error('暂仅支持在主控机分支本地会话，请在目标设备上操作。');
+        }
+        return sessionManager.forkSession(sessionId, input);
+      },
+      rewindSession: async (sessionId, input) => {
+        const existing = store.getSession(sessionId);
+        if (!existing) throw new Error(`Session not found: ${sessionId}`);
+        if (existing.hostId !== config.hostId) {
+          throw new Error('暂仅支持在主控机回退本地会话。');
+        }
+        return sessionManager.rewindSession(sessionId, input);
+      },
+      forkThread: (input) => coordinator.forkThread(input),
+      rewindThread: (input) => coordinator.rewindThread(input),
       listSessionEvents: (sessionId) => store.listSessionEvents(sessionId),
       resolveApproval: dispatchResolveApproval,
       sendMailbox: (input: SendMailboxInput) => mailboxRouter.send(input),

@@ -5,6 +5,11 @@ import { URL } from 'node:url';
 import type {
   CollabWorkflowPresetInput,
   CreateSessionInput,
+  ForkAssistantThreadInput,
+  ForkSessionInput,
+  RewindAssistantThreadInput,
+  RewindSessionInput,
+  UpdateSessionInput,
   ResolveApprovalInput,
   SendMailboxInput,
   SessionEvent,
@@ -43,6 +48,11 @@ export interface HttpApiDeps {
   createSession: (input: CreateSessionInput) => Promise<unknown>;
   sendPrompt: (sessionId: string, prompt: string, requestId?: string, leaseToken?: string) => Promise<unknown>;
   abortSession: (sessionId: string) => Promise<unknown>;
+  updateSession: (sessionId: string, input: UpdateSessionInput) => unknown;
+  forkSession: (sessionId: string, input: ForkSessionInput) => Promise<unknown>;
+  rewindSession: (sessionId: string, input: RewindSessionInput) => Promise<unknown>;
+  forkThread: (input: ForkAssistantThreadInput) => unknown;
+  rewindThread: (input: RewindAssistantThreadInput) => unknown;
   listSessionEvents: (sessionId: string) => SessionEvent[];
   resolveApproval: (input: ResolveApprovalInput) => Promise<unknown>;
   sendMailbox: (input: SendMailboxInput) => Promise<unknown>;
@@ -99,7 +109,7 @@ function corsHeaders(req: http.IncomingMessage, strictOrigin: boolean): Record<s
     'Content-Type': 'application/json; charset=utf-8',
     ...(allowedOrigin ? { 'Access-Control-Allow-Origin': allowedOrigin } : {}),
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
   };
 }
 
@@ -109,7 +119,7 @@ function sendJson(res: http.ServerResponse, status: number, data: unknown, req?:
       'Content-Type': 'application/json; charset=utf-8',
       ...(!strictOrigin ? { 'Access-Control-Allow-Origin': '*' } : {}),
       'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
     }),
     ...extraHeaders,
   });
@@ -518,6 +528,43 @@ export function createHttpServer(deps: HttpApiDeps): http.Server {
           const sessionId = decodeURIComponent(sessionAbortMatch[1]);
           const session = await deps.abortSession(sessionId);
           sendJson(res, 200, { session }, req, strictOrigin);
+          return;
+        }
+
+        const sessionUpdateMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
+        if (method === 'PATCH' && sessionUpdateMatch) {
+          const sessionId = decodeURIComponent(sessionUpdateMatch[1]);
+          const body = await readJsonBody<UpdateSessionInput>(req);
+          const session = deps.updateSession(sessionId, body);
+          sendJson(res, 200, { session }, req, strictOrigin);
+          return;
+        }
+
+        const sessionForkMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/fork$/);
+        if (method === 'POST' && sessionForkMatch) {
+          const sessionId = decodeURIComponent(sessionForkMatch[1]);
+          const body = await readJsonBody<ForkSessionInput>(req);
+          sendJson(res, 201, await deps.forkSession(sessionId, body), req, strictOrigin);
+          return;
+        }
+
+        const sessionRewindMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/rewind$/);
+        if (method === 'POST' && sessionRewindMatch) {
+          const sessionId = decodeURIComponent(sessionRewindMatch[1]);
+          const body = await readJsonBody<RewindSessionInput>(req);
+          sendJson(res, 200, await deps.rewindSession(sessionId, body), req, strictOrigin);
+          return;
+        }
+
+        if (method === 'POST' && pathname === '/api/jobs/fork') {
+          const body = await readJsonBody<ForkAssistantThreadInput>(req);
+          sendJson(res, 201, deps.forkThread(body), req, strictOrigin);
+          return;
+        }
+
+        if (method === 'POST' && pathname === '/api/jobs/rewind') {
+          const body = await readJsonBody<RewindAssistantThreadInput>(req);
+          sendJson(res, 200, deps.rewindThread(body), req, strictOrigin);
           return;
         }
 
