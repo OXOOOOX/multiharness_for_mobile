@@ -16,6 +16,7 @@ export interface SubmitJobInput {
   model?: string;
   thinking?: string;
   mode?: AgentMode;
+  strictNoTrace?: boolean;
   cwd?: string;
 }
 
@@ -29,6 +30,7 @@ export interface ForkAssistantThreadInput {
   model?: string;
   thinking?: string;
   mode?: AgentMode;
+  strictNoTrace?: boolean;
   cwd?: string;
   requestId?: string;
 }

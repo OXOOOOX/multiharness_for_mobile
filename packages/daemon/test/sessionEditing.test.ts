@@ -208,3 +208,93 @@ test('JobCoordinator supports forkThread and rewindThread with in-flight guards'
   assert.throws(() => coordinator.rewindThread({ threadId: 'job_1', upToJobId: 'job_1' }), /仍在执行或等待审批/);
   assert.ok(snapshots.length >= 2);
 });
+
+test('JobCoordinator enforces strictNoTrace for background agent dispatches', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-job-strict-'));
+  const store = new SqliteStore(path.join(dir, 'db.sqlite'));
+  let isolation: 'unverified' | 'isolated_verified' = 'unverified';
+  const getHost = (): HostInfo => ({
+    ...makeHost(),
+    capabilities: [
+      {
+        scopeKey: 'mac-hub:default:codex_cli',
+        hostId: 'mac-hub',
+        sourceKind: 'codex_cli',
+        harness: 'codex',
+        accountScope: 'default',
+        availability: 'ready',
+        canDiscover: true,
+        canReadReplay: true,
+        canFollowReadonly: false,
+        canContinueSameThread: true,
+        canReleaseHandoff: false,
+        canLocateExact: false,
+        observationMode: 'snapshot_poll',
+        granularity: 'full_turn',
+        nativeVisibility: 'verified_visible',
+        backgroundHistoryIsolation: isolation,
+        configHash: 'cfg-test',
+        verifiedAt: new Date().toISOString(),
+      },
+    ],
+  });
+  store.upsertHost(getHost());
+
+  const coordinator = new JobCoordinator({
+    hubHostId: 'mac-hub',
+    store,
+    approvals: new ApprovalGate(store),
+    hosts: () => [getHost()],
+    publish: () => {},
+    dispatch: async () => undefined,
+    plan: async () => ({
+      kind: 'agent',
+      hostId: 'mac-hub',
+      harness: 'codex',
+      mode: 'background',
+      prompt: 'read-only summary',
+      message: '后台执行',
+    }),
+  });
+  t.after(async () => {
+    await coordinator.close();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  const waitStatus = async (jobId: string, expected: string[]) => {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      const current = store.getJob(jobId);
+      if (current && expected.includes(current.status)) return current;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    return store.getJob(jobId);
+  };
+
+  // Unverified background channel is blocked when strictNoTrace is enabled
+  const blocked = coordinator.submit({
+    requestId: 'strict_block_1',
+    goal: 'run silently',
+    assistant: 'codex',
+    mode: 'background',
+    strictNoTrace: true,
+  });
+  const blockedDone = await waitStatus(blocked.id, ['failed', 'awaiting_approval', 'completed']);
+  assert.equal(blockedDone?.status, 'failed');
+  assert.match(blockedDone?.error ?? '', /严格无痕/);
+  assert.match(blockedDone?.error ?? '', /isolated_verified/);
+
+  // Verified isolated channel proceeds to awaiting_approval
+  isolation = 'isolated_verified';
+  const allowed = coordinator.submit({
+    requestId: 'strict_allow_1',
+    goal: 'run silently',
+    assistant: 'codex',
+    mode: 'background',
+    strictNoTrace: true,
+  });
+  const allowedDone = await waitStatus(allowed.id, ['failed', 'awaiting_approval', 'completed']);
+  assert.equal(allowedDone?.status, 'awaiting_approval');
+  assert.equal(allowedDone?.strictNoTrace, true);
+});

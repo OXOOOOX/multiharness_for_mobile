@@ -27,6 +27,7 @@ import {
   Check,
   ChevronDown,
   CircleCheck,
+  Eye,
   EyeOff,
   FlaskConical,
   Folder,
@@ -109,7 +110,16 @@ const levels = new Map(
     persistent: '持续',
   }),
 );
-const modeNames: Record<AgentMode, string> = { auto: '自动', native: '原生会话', background: '后台只读' };
+const modeNames: Record<AgentMode, string> = {
+  auto: '自动',
+  native: '桌面可见',
+  background: '静默后台',
+};
+const modeOptions: Array<{ key: AgentMode; label: string; desc: string }> = [
+  { key: 'auto', label: '自动', desc: '按任务性质自动选择桌面可见或静默后台' },
+  { key: 'native', label: '桌面可见', desc: '以原生会话执行，可在桌面客户端查看与接管' },
+  { key: 'background', label: '静默后台', desc: '后台只读执行，不打扰桌面会话列表' },
+];
 
 const THINKING_ORDER = [
   'off',
@@ -395,6 +405,7 @@ function Inspector({ jobs, job, hosts, onSelect, onClose }: {
                 <dt>执行端配置</dt><dd>沿用设备默认模型与 Thinking</dd>
                 {job.plan.cwd && <><dt>项目目录</dt><dd className="mono">{job.plan.cwd}</dd></>}
               </>}
+              {job.strictNoTrace && <><dt>无痕校验</dt><dd>已开启（仅允许已验证隔离通道）</dd></>}
               {job.result && <>
                 <dt>耗时</dt><dd>{job.result.elapsedMs} ms</dd>
                 <dt>退出码</dt><dd>{job.result.exitCode}</dd>
@@ -929,6 +940,8 @@ export function AssistantView({
   const [showInspector, setShowInspector] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const modelMenuRef = useRef<HTMLDivElement>(null);
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const modeMenuRef = useRef<HTMLDivElement>(null);
   const [activePanel, setActivePanel] = useState<'chat' | 'plans' | 'experiments'>('chat');
 
   // Multi-subtask Plan composer state
@@ -1040,18 +1053,28 @@ export function AssistantView({
   };
 
   useEffect(() => {
-    if (submitting) setModelMenuOpen(false);
+    if (submitting) {
+      setModelMenuOpen(false);
+      setModeMenuOpen(false);
+    }
   }, [submitting]);
 
   useEffect(() => {
-    if (!modelMenuOpen) return;
+    if (!modelMenuOpen && !modeMenuOpen) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (modelMenuOpen && modelMenuRef.current && !modelMenuRef.current.contains(target)) {
         setModelMenuOpen(false);
+      }
+      if (modeMenuOpen && modeMenuRef.current && !modeMenuRef.current.contains(target)) {
+        setModeMenuOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setModelMenuOpen(false);
+      if (e.key === 'Escape') {
+        setModelMenuOpen(false);
+        setModeMenuOpen(false);
+      }
     };
     document.addEventListener('pointerdown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
@@ -1059,7 +1082,7 @@ export function AssistantView({
       document.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [modelMenuOpen]);
+  }, [modelMenuOpen, modeMenuOpen]);
 
   // A discovery refresh must not silently change what the composer will send.
   useEffect(() => {
@@ -1081,14 +1104,17 @@ export function AssistantView({
     const goal = draft.trim();
     const previous = retry.current;
     const project = mode === 'native' ? cwd.trim() || undefined : undefined;
+    const effectiveStrictNoTrace = mode !== 'native' && strictNoTrace ? true : undefined;
     const request = previous && previous.goal === goal && previous.assistant === selected &&
       previous.model === (model || undefined) && previous.thinking === (thinking || undefined) &&
-      previous.mode === mode && previous.cwd === project
+      previous.mode === mode && previous.strictNoTrace === effectiveStrictNoTrace &&
+      previous.cwd === project
       ? previous
       : {
           goal,
           assistant: selected,
           mode,
+          ...(effectiveStrictNoTrace ? { strictNoTrace: true } : {}),
           cwd: project,
           model: model || undefined,
           thinking: thinking || undefined,
@@ -1711,7 +1737,10 @@ export function AssistantView({
                         (supportsThinking ? ` · 思考强度：${thinkingName}` : '') +
                         (models.length ? `（已探测 ${models.length} 个模型）` : '')
                       }
-                      onClick={() => setModelMenuOpen((v) => !v)}
+                      onClick={() => {
+                        setModeMenuOpen(false);
+                        setModelMenuOpen((v) => !v);
+                      }}
                     >
                       {selected === 'deepseek' && model ? (
                         <AgentIcon harness={selected} model={model} size={17} />
@@ -1847,25 +1876,120 @@ export function AssistantView({
                       </div>
                     )}
                   </div>
-                  <label className="model-select mode-select" title={'委派方式 · ' + modeNames[mode]}>
-                    <Route size={15} aria-hidden="true" />
-                    <span className="mode-label" aria-hidden="true">{modeNames[mode]}</span>
-                    <select aria-label="委派方式" value={mode} disabled={submitting}
-                      onChange={(e) => setMode(e.target.value as AgentMode)}>
-                      {Object.entries(modeNames).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
-                    </select>
-                    <ChevronDown size={14} />
-                  </label>
-                  <button
-                    type="button"
-                    className={'btn strict-toggle ' + (strictNoTrace ? 'ok' : '')}
-                    aria-pressed={strictNoTrace}
-                    title="严格无痕：仅在已验证无外部历史留痕时允许执行后台任务"
-                    onClick={() => setStrictNoTrace((v) => !v)}
-                  >
-                    <EyeOff size={15} aria-hidden="true" />
-                    <span className="strict-label">严格无痕</span>
-                  </button>
+                  <div className="mode-picker-wrap" ref={modeMenuRef}>
+                    <button
+                      type="button"
+                      className={
+                        'model-select mode-trigger' +
+                        (modeMenuOpen ? ' is-open' : '') +
+                        (mode !== 'native' && strictNoTrace ? ' has-strict' : '')
+                      }
+                      aria-haspopup="dialog"
+                      aria-expanded={modeMenuOpen}
+                      aria-label="可见性与执行模式"
+                      disabled={submitting}
+                      title={
+                        '可见性与执行模式 · ' +
+                        modeNames[mode] +
+                        (mode !== 'native' && strictNoTrace ? ' · 严格无痕已开启' : '')
+                      }
+                      onClick={() => {
+                        setModelMenuOpen(false);
+                        setModeMenuOpen((v) => !v);
+                      }}
+                    >
+                      {mode === 'native' ? (
+                        <Eye size={15} className="mode-icon" aria-hidden="true" />
+                      ) : mode === 'background' ? (
+                        <EyeOff size={15} className="mode-icon" aria-hidden="true" />
+                      ) : (
+                        <Route size={15} className="mode-icon" aria-hidden="true" />
+                      )}
+                      <span className="mode-label">{modeNames[mode]}</span>
+                      {mode !== 'native' && strictNoTrace && (
+                        <small className="strict-chip">无痕</small>
+                      )}
+                      <ChevronDown size={14} className="picker-caret" aria-hidden="true" />
+                    </button>
+
+                    {modeMenuOpen && (
+                      <div className="mode-popover" role="dialog" aria-label="选择执行可见性">
+                        <div className="mtp-head">
+                          <span className="mtp-title">
+                            {mode === 'native' ? (
+                              <Eye size={14} aria-hidden="true" />
+                            ) : mode === 'background' ? (
+                              <EyeOff size={14} aria-hidden="true" />
+                            ) : (
+                              <Route size={14} aria-hidden="true" />
+                            )}
+                            <strong>执行可见性</strong>
+                          </span>
+                          <button
+                            type="button"
+                            className="icon-button mtp-close"
+                            aria-label="关闭可见性面板"
+                            onClick={() => setModeMenuOpen(false)}
+                          >
+                            <X size={14} />
+                          </button>
+                        </div>
+
+                        <div className="mode-options" role="listbox" aria-label="可见性模式">
+                          {modeOptions.map((opt) => {
+                            const activeMode = mode === opt.key;
+                            return (
+                              <button
+                                key={opt.key}
+                                type="button"
+                                role="option"
+                                aria-selected={activeMode}
+                                className={'mode-option' + (activeMode ? ' active' : '')}
+                                onClick={() => {
+                                  setMode(opt.key);
+                                  setModeMenuOpen(false);
+                                }}
+                              >
+                                <span className="mode-option-icon" aria-hidden="true">
+                                  {opt.key === 'native' ? (
+                                    <Eye size={15} />
+                                  ) : opt.key === 'background' ? (
+                                    <EyeOff size={15} />
+                                  ) : (
+                                    <Route size={15} />
+                                  )}
+                                </span>
+                                <span className="mode-option-copy">
+                                  <strong>{opt.label}</strong>
+                                  <small>{opt.desc}</small>
+                                </span>
+                                {activeMode && <Check size={14} className="mtp-check" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <div className="mode-strict-footer">
+                          {mode === 'native' ? (
+                            <p className="mtp-thinking-note">桌面可见模式会保留原生会话，不适用严格无痕。</p>
+                          ) : (
+                            <button
+                              type="button"
+                              className={'mode-strict-row' + (strictNoTrace ? ' is-on' : '')}
+                              aria-pressed={strictNoTrace}
+                              onClick={() => setStrictNoTrace((v) => !v)}
+                            >
+                              <span className="mode-strict-copy">
+                                <strong>严格无痕校验</strong>
+                                <small>仅允许已验证不留外部历史的后台通道执行</small>
+                              </span>
+                              <span className={'mode-switch' + (strictNoTrace ? ' is-on' : '')} aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   <button className="send" type="submit" disabled={blocked} aria-label="发送任务">
                     {submitting ? <LoaderCircle className="spin" size={18} /> : <ArrowUp size={21} />}
                   </button>

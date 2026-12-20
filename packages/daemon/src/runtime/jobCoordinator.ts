@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   AssistantJob,
+  AssistantKind,
   AssistantPlan,
   ForkAssistantThreadInput,
   HostInfo,
@@ -9,8 +10,22 @@ import type {
   JobExecution,
   JobStatus,
   RewindAssistantThreadInput,
+  SourceKind,
   SubmitJobInput,
 } from '@multiharness/protocol';
+
+function harnessToSourceKind(harness: AssistantKind): SourceKind {
+  switch (harness) {
+    case 'codex':
+      return 'codex_cli';
+    case 'gemini':
+      return 'gemini_cli';
+    case 'deepseek':
+      return 'dsh';
+    case 'antigravity':
+      return 'antigravity_cli';
+  }
+}
 import type { ApprovalGate } from './approvalGate.js';
 import type { SqliteStore } from '../store/sqliteStore.js';
 import { checkAssistant, isProjectPath, planAssistant } from './assistant.js';
@@ -98,6 +113,7 @@ export class JobCoordinator {
 
   submit(input: SubmitJobInput): AssistantJob {
     const { assistant, requestId, threadId, model, thinking, mode = 'auto' } = input;
+    const strictNoTrace = Boolean(input.strictNoTrace);
     const goal = typeof input.goal === 'string' ? input.goal.trim() : '';
     if (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId) ||
         !goal || goal.length > 16000 || !['codex', 'deepseek', 'gemini', 'antigravity'].includes(assistant)) {
@@ -113,7 +129,8 @@ export class JobCoordinator {
     if (existing) {
       if (existing.goal !== goal || existing.assistant !== assistant || existing.threadId !== (threadId ?? id) ||
           existing.model !== model || existing.thinking !== thinking ||
-          (existing.mode ?? 'auto') !== mode || existing.cwd !== cwd) {
+          (existing.mode ?? 'auto') !== mode || Boolean(existing.strictNoTrace) !== strictNoTrace ||
+          existing.cwd !== cwd) {
         throw new Error('请求 ID 已用于另一条消息。');
       }
       return existing;
@@ -128,6 +145,7 @@ export class JobCoordinator {
     ) : [];
     const job: AssistantJob = {
       id, requestId, goal, assistant, model, thinking, mode, cwd, threadId: threadId ?? id, status: 'planning',
+      ...(strictNoTrace ? { strictNoTrace: true } : {}),
       logs: [], createdAt: now(), updatedAt: now(),
     };
     this.update(job, 'planning', '助理正在分析请求和可用设备。');
@@ -180,6 +198,7 @@ export class JobCoordinator {
         model: input.model,
         thinking: input.thinking,
         mode: input.mode ?? 'auto',
+        strictNoTrace: input.strictNoTrace,
         cwd: input.cwd,
       });
       const tagged: AssistantJob = {
@@ -221,6 +240,7 @@ export class JobCoordinator {
         model: input.model,
         thinking: input.thinking,
         mode: input.mode ?? 'auto',
+        strictNoTrace: input.strictNoTrace,
         cwd: input.cwd,
       });
       newJob = {
@@ -292,6 +312,16 @@ export class JobCoordinator {
     const target = this.deps.hosts().find(host => host.hostId === proposal.hostId && host.online);
     if (!target) throw new Error('目标设备当前不在线。');
     const plan = bindPlan(job, proposal, target);
+    if (job.strictNoTrace && plan.kind === 'agent' && plan.mode !== 'native') {
+      const sourceKind = harnessToSourceKind(plan.harness);
+      const cap = target.capabilities?.find((c) => c.sourceKind === sourceKind);
+      const isolation = cap?.backgroundHistoryIsolation ?? 'unverified';
+      if (isolation !== 'isolated_verified') {
+        throw new Error(
+          `已开启严格无痕模式，但 ${target.name}/${sourceKind} 的后台隔离等级为 ${isolation}，缺少 isolated_verified 证据，已阻断执行。`,
+        );
+      }
+    }
     job.plan = plan;
     const planDigest = computePlanDigest(plan);
     const expiresAt = new Date(Date.now() + DEFAULT_APPROVAL_TTL_MS).toISOString();
