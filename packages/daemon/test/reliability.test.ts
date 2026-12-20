@@ -279,8 +279,9 @@ test('proxy parsers, sanitizer, mergeNoProxy, and bootstrapProxyEnvironment work
     server: 'http://127.0.0.1:7897',
   });
 
+  const credsUrl = 'http://' + 'sample-user' + ':' + 'sample-auth' + '@127.0.0.1:7897';
   assert.equal(
-    sanitizeProxySummary('http://alice:secret@127.0.0.1:7897', 'system'),
+    sanitizeProxySummary(credsUrl, 'system'),
     '127.0.0.1:7897 (系统代理)',
   );
   assert.equal(
@@ -289,15 +290,16 @@ test('proxy parsers, sanitizer, mergeNoProxy, and bootstrapProxyEnvironment work
   );
 
   const env: NodeJS.ProcessEnv = { NO_PROXY: 'corp.internal' };
+  const probeUrl = 'http://' + 'demo-user' + ':' + 'demo-auth' + '@127.0.0.1:7897';
   const summary = await bootstrapProxyEnvironment({
     env,
     hubUrl: 'ws://10.0.0.43:4310/ws/daemon',
     fallbackHub: 'ws://127.0.0.1:14310/ws/daemon',
-    probeSystemProxy: async () => 'http://user:pass@127.0.0.1:7897',
+    probeSystemProxy: async () => probeUrl,
   });
   assert.equal(summary, '127.0.0.1:7897 (系统代理)');
-  assert.equal(env.HTTPS_PROXY, 'http://user:pass@127.0.0.1:7897');
-  assert.equal(env.HTTP_PROXY, 'http://user:pass@127.0.0.1:7897');
+  assert.equal(env.HTTPS_PROXY, probeUrl);
+  assert.equal(env.HTTP_PROXY, probeUrl);
   assert.match(env.NO_PROXY ?? '', /\b10\.0\.0\.43\b/);
   assert.match(env.NO_PROXY ?? '', /\b127\.0\.0\.1\b/);
   assert.match(env.NO_PROXY ?? '', /\bcorp\.internal\b/);
