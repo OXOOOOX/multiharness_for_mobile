@@ -12,7 +12,25 @@ import {
   type HarnessAdapter,
 } from './base.js';
 
-const VALID_EFFORTS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+const EFFORT_ORDER = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+const EFFORT_RANK = new Map<string, number>(EFFORT_ORDER.map((e, i) => [e, i]));
+const VALID_EFFORTS = new Set<string>(EFFORT_ORDER);
+const ID_EFFORT_SUFFIX_RE = /^(.+)-(none|low|medium|high|xhigh|max)$/i;
+const LABEL_EFFORT_SUFFIX_RE = /^(.+?)\s*\((none|low|medium|high|xhigh|max)\)\s*$/i;
+
+export interface AntigravityModelCatalog {
+  models: AssistantModel[];
+  /** baseModelId -> Map<effort, concreteAgyModelId> */
+  variants: Map<string, Map<string, string>>;
+  /** baseModelId -> default effort */
+  defaults: Map<string, string>;
+}
+
+let latestCatalog: AntigravityModelCatalog = {
+  models: [],
+  variants: new Map(),
+  defaults: new Map(),
+};
 
 export function findAgy(): Promise<string | null> {
   const candidates =
@@ -46,18 +64,129 @@ function assistantEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-export function parseAntigravityModels(output: string): AssistantModel[] {
-  const models = new Map<string, AssistantModel>();
+export function parseAntigravityModelCatalog(output: string): AntigravityModelCatalog {
+  const entries = new Map<
+    string,
+    | { kind: 'standalone'; model: AssistantModel }
+    | {
+        kind: 'grouped';
+        id: string;
+        label: string;
+        firstEffort: string;
+        efforts: Map<string, string>;
+      }
+  >();
+
   for (const rawLine of output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || /^fetching\b/i.test(line) || /^error:/i.test(line)) continue;
     const match = line.match(/^([a-zA-Z0-9][a-zA-Z0-9._:/-]{0,179})(?:\t|\s{2,})(.+)$/);
     if (!match) continue;
-    const id = match[1];
-    const label = match[2].trim().slice(0, 120) || id;
-    models.set(id, { id, label, thinking: [], isDefault: false });
+    const rawId = match[1];
+    const rawLabel = match[2].trim().slice(0, 120) || rawId;
+
+    const idMatch = rawId.match(ID_EFFORT_SUFFIX_RE);
+    const labelMatch = rawLabel.match(LABEL_EFFORT_SUFFIX_RE);
+    const isVariant =
+      Boolean(idMatch) &&
+      ((Boolean(labelMatch) && labelMatch![2].toLowerCase() === idMatch![2].toLowerCase()) ||
+        rawLabel === rawId);
+
+    if (isVariant && idMatch) {
+      const baseId = idMatch[1];
+      const effort = idMatch[2].toLowerCase();
+      const baseLabel = (labelMatch ? labelMatch[1].trim() : baseId).slice(0, 120) || baseId;
+      const existing = entries.get(baseId);
+      if (existing && existing.kind === 'grouped') {
+        existing.efforts.set(effort, rawId);
+      } else {
+        entries.set(baseId, {
+          kind: 'grouped',
+          id: baseId,
+          label: baseLabel,
+          firstEffort: effort,
+          efforts: new Map([[effort, rawId]]),
+        });
+      }
+    } else {
+      entries.set(rawId, {
+        kind: 'standalone',
+        model: { id: rawId, label: rawLabel, thinking: [], isDefault: false },
+      });
+    }
   }
-  return [...models.values()];
+
+  const models: AssistantModel[] = [];
+  const variants = new Map<string, Map<string, string>>();
+  const defaults = new Map<string, string>();
+
+  for (const entry of entries.values()) {
+    if (entry.kind === 'standalone') {
+      models.push(entry.model);
+      continue;
+    }
+    const thinking = [...entry.efforts.keys()].sort(
+      (a, b) => (EFFORT_RANK.get(a) ?? 999) - (EFFORT_RANK.get(b) ?? 999),
+    );
+    const defaultThinking =
+      entry.firstEffort !== 'low'
+        ? entry.firstEffort
+        : thinking.includes('medium')
+          ? 'medium'
+          : entry.firstEffort;
+    variants.set(entry.id, entry.efforts);
+    defaults.set(entry.id, defaultThinking);
+    models.push({
+      id: entry.id,
+      label: entry.label,
+      thinking,
+      defaultThinking,
+      isDefault: false,
+    });
+  }
+
+  return { models, variants, defaults };
+}
+
+export function parseAntigravityModels(output: string): AssistantModel[] {
+  return parseAntigravityModelCatalog(output).models;
+}
+
+export function resolveAntigravityModelArgs(
+  model?: string,
+  thinking?: string,
+  catalog: AntigravityModelCatalog = latestCatalog,
+): { model?: string; effort?: string } {
+  const effort = thinking?.trim().toLowerCase() || undefined;
+  if (!model) return { model: undefined, effort };
+
+  if (catalog.variants.has(model)) {
+    const variants = catalog.variants.get(model)!;
+    const chosen = effort ?? catalog.defaults.get(model);
+    if (chosen && variants.has(chosen)) {
+      return { model: variants.get(chosen)!, effort: chosen };
+    }
+    if (chosen) {
+      return { model: `${model}-${chosen}`, effort: chosen };
+    }
+    return { model, effort: undefined };
+  }
+
+  const idMatch = model.match(ID_EFFORT_SUFFIX_RE);
+  if (idMatch) {
+    const baseId = idMatch[1];
+    const existingEffort = idMatch[2].toLowerCase();
+    if (effort && effort !== existingEffort) {
+      const assembled = catalog.variants.get(baseId)?.get(effort) ?? `${baseId}-${effort}`;
+      return { model: assembled, effort };
+    }
+    return { model, effort };
+  }
+
+  if (effort) {
+    return { model: `${model}-${effort}`, effort };
+  }
+  return { model, effort: undefined };
 }
 
 export async function discoverAntigravityModels(bin: string): Promise<AssistantModel[]> {
@@ -76,7 +205,9 @@ export async function discoverAntigravityModels(bin: string): Promise<AssistantM
       },
     });
     if (exitCode !== 0) return [];
-    return parseAntigravityModels(output);
+    const catalog = parseAntigravityModelCatalog(output);
+    latestCatalog = catalog;
+    return catalog.models;
   } catch {
     return [];
   } finally {
@@ -202,11 +333,12 @@ export class AntigravityCliAdapter implements HarnessAdapter {
     } else if (ctx.externalSessionId) {
       args.push('--conversation', ctx.externalSessionId);
     }
-    if (ctx.model) {
-      args.push('--model', ctx.model);
+    const resolved = resolveAntigravityModelArgs(ctx.model, ctx.thinking);
+    if (resolved.model) {
+      args.push('--model', resolved.model);
     }
-    if (ctx.thinking) {
-      args.push('--effort', ctx.thinking);
+    if (resolved.effort && VALID_EFFORTS.has(resolved.effort)) {
+      args.push('--effort', resolved.effort);
     }
 
     // Prompts travel exclusively over stdin as NDJSON, never in process argv.

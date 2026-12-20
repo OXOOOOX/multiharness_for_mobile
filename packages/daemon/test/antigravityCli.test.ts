@@ -6,7 +6,9 @@ import test from 'node:test';
 import {
   AntigravityCliAdapter,
   discoverAntigravityModels,
+  parseAntigravityModelCatalog,
   parseAntigravityModels,
+  resolveAntigravityModelArgs,
 } from '../src/adapters/antigravityCli.js';
 import { locateNativeSession, NativeAgent } from '../src/adapters/nativeAgent.js';
 import { probeLocalCapabilities } from '../src/runtime/capabilities.js';
@@ -129,17 +131,64 @@ test('AntigravityCliAdapter.parseOutputLine handles stream-json events', () => {
   ]);
 });
 
-test('parseAntigravityModels parses tab-separated agy models output', () => {
+test('parseAntigravityModels groups effort variants and preserves standalone models', () => {
   const sample = [
     '\x1b[2KFetching available models...',
     'gemini-4-neon-high\tGemini Neon (High)',
+    'gemini-4-neon-xhigh\tGemini Neon (XHigh)',
+    'gemini-4-neon-medium\tGemini Neon (Medium)',
+    'gemini-4-neon-low\tGemini Neon (Low)',
+    'gemini-pro-orchestrator-neon\tOrchestrator (Neon)',
+    'gemini-pro-orchestrator\tOrchestrator (Carbon)',
+    'claude-opus-5-5-low\tClaude Opus 5.5 (Low)',
     'claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)',
+    'claude-opus-5-5-high\tClaude Opus 5.5 (High)',
     'Error: ignore me',
   ].join('\n');
+  const catalog = parseAntigravityModelCatalog(sample);
   assert.deepEqual(parseAntigravityModels(sample), [
-    { id: 'gemini-4-neon-high', label: 'Gemini Neon (High)', thinking: [], isDefault: false },
-    { id: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 (Medium)', thinking: [], isDefault: false },
+    {
+      id: 'gemini-4-neon',
+      label: 'Gemini Neon',
+      thinking: ['low', 'medium', 'high', 'xhigh'],
+      defaultThinking: 'high',
+      isDefault: false,
+    },
+    { id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)', thinking: [], isDefault: false },
+    { id: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)', thinking: [], isDefault: false },
+    {
+      id: 'claude-opus-5-5',
+      label: 'Claude Opus 5.5',
+      thinking: ['low', 'medium', 'high'],
+      defaultThinking: 'medium',
+      isDefault: false,
+    },
   ]);
+
+  assert.deepEqual(resolveAntigravityModelArgs('gemini-4-neon', 'xhigh', catalog), {
+    model: 'gemini-4-neon-xhigh',
+    effort: 'xhigh',
+  });
+  assert.deepEqual(resolveAntigravityModelArgs('gemini-4-neon', undefined, catalog), {
+    model: 'gemini-4-neon-high',
+    effort: 'high',
+  });
+  assert.deepEqual(resolveAntigravityModelArgs('gemini-pro-orchestrator-neon', undefined, catalog), {
+    model: 'gemini-pro-orchestrator-neon',
+    effort: undefined,
+  });
+  assert.deepEqual(resolveAntigravityModelArgs('gemini-4-neon-high', 'low', catalog), {
+    model: 'gemini-4-neon-low',
+    effort: 'low',
+  });
+  assert.deepEqual(
+    resolveAntigravityModelArgs('gemini-4-neon', 'medium', {
+      models: [],
+      variants: new Map(),
+      defaults: new Map(),
+    }),
+    { model: 'gemini-4-neon-medium', effort: 'medium' },
+  );
 });
 
 test('AntigravityCliAdapter.detect respects auth state and AGY_BIN', async (t) => {
@@ -180,7 +229,10 @@ if (args[0] === '--version') {
 
   const models = await discoverAntigravityModels(fakeBin);
   assert.equal(models.length, 1);
-  assert.equal(models[0].id, 'gemini-4-neon-high');
+  assert.equal(models[0].id, 'gemini-4-neon');
+  assert.equal(models[0].label, 'Gemini Neon');
+  assert.deepEqual(models[0].thinking, ['high']);
+  assert.equal(models[0].defaultThinking, 'high');
 
   const stateDir = path.join(dir, '.gemini', 'antigravity-cli');
   fs.mkdirSync(stateDir, { recursive: true });
@@ -249,7 +301,7 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'agy-co
     cwd: dir,
     prompt: secretPrompt,
     readOnly: true,
-    model: 'gemini-4-neon-high',
+    model: 'gemini-4-neon',
     thinking: 'high',
     signal: new AbortController().signal,
     emit: (ev) => events.push(ev),

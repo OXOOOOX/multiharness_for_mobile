@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { type CSSProperties, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AgentMode,
   ApprovalRequest,
@@ -110,6 +110,28 @@ const levels = new Map(
   }),
 );
 const modeNames: Record<AgentMode, string> = { auto: '自动', native: '原生会话', background: '后台只读' };
+
+const THINKING_ORDER = [
+  'off',
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+  'on',
+  'persistent',
+];
+const THINKING_RANK = new Map(THINKING_ORDER.map((v, i) => [v, i]));
+function sortThinkingLevels(items: string[]) {
+  return [...items].sort((a, b) => {
+    const ra = THINKING_RANK.get(a.toLowerCase()) ?? 999;
+    const rb = THINKING_RANK.get(b.toLowerCase()) ?? 999;
+    return ra - rb;
+  });
+}
 
 function thinkingLabel(value: string) {
   return levels.get(value.toLowerCase()) ?? value;
@@ -961,15 +983,44 @@ export function AssistantView({
   const settings = choice[selected] ?? (lastTurn?.model ? lastTurn : prefs[selected]);
   const preferred = models.find(m => m.isDefault && m.available !== false)
     ?? models.find(m => m.available !== false) ?? models[0];
-  const model = settings?.model ?? preferred?.id ?? '';
+  let rawModel = settings?.model ?? preferred?.id ?? '';
+  let rawThinking = settings?.thinking;
+  if (selected === 'antigravity' && rawModel && !models.some(m => m.id === rawModel)) {
+    const suffixMatch = rawModel.match(/^(.+)-(none|low|medium|high|xhigh|max)$/i);
+    if (suffixMatch) {
+      const grouped = models.find(m => m.id === suffixMatch[1]);
+      const effort = suffixMatch[2].toLowerCase();
+      if (grouped && grouped.thinking.includes(effort)) {
+        rawModel = grouped.id;
+        rawThinking = rawThinking || effort;
+      }
+    }
+  }
+  const model = rawModel;
   const current = models.find(m => m.id === model);
-  const thinking = settings?.thinking ?? current?.defaultThinking ?? '';
+  const thinking = rawThinking ?? current?.defaultThinking ?? '';
   const offline = current?.available === false;
   const invalidModel = Boolean(model && !current);
   const invalidThinking = Boolean(thinking && !current?.thinking.includes(thinking));
   const supportsThinking = Boolean(current?.thinking.length);
   const modelName = current?.label || model || '客户端默认';
-  const thinkingName = thinking ? thinkingLabel(thinking) : supportsThinking || !model ? '默认' : '不可选';
+  const thinkingName = thinking ? thinkingLabel(thinking) : supportsThinking || !model ? '默认' : '固定强度';
+  const orderedThinking = current ? sortThinkingLevels(current.thinking) : [];
+  const thinkingStops = [
+    ...(!current?.defaultThinking ? [{ value: '', label: '默认', title: '客户端默认' }] : []),
+    ...orderedThinking.map((level) => ({
+      value: level,
+      label: thinkingLabel(level),
+      title: thinkingOption(level),
+    })),
+  ];
+  const matchedStopIndex = thinkingStops.findIndex(
+    (s) => s.value === (thinking || current?.defaultThinking || ''),
+  );
+  const activeStopIndex =
+    matchedStopIndex >= 0 ? matchedStopIndex : Math.max(0, thinkingStops.length - 1);
+  const sliderPct =
+    thinkingStops.length > 1 ? (activeStopIndex / (thinkingStops.length - 1)) * 100 : 100;
   const warning = !connected || !selected ? ''
     : !harness ? '此助理当前不可用，请重新选择助理。'
     : offline ? '当前模型已离线，请等待重新连接或选择其他模型。'
@@ -1749,46 +1800,48 @@ export function AssistantView({
                         <div className="mtp-thinking">
                           <div className="mtp-thinking-head">
                             <span>思考强度</span>
-                            <small>{supportsThinking ? thinkingName : '随模型设定'}</small>
+                            <strong className={'mtp-thinking-current' + (supportsThinking ? '' : ' is-fixed')}>
+                              {supportsThinking ? thinkingName : '固定强度'}
+                            </strong>
                           </div>
-                          {supportsThinking || invalidThinking ? (
-                            <div className="mtp-thinking-pills" role="group" aria-label="思考强度">
-                              {(!current?.defaultThinking || !thinking) && (
-                                <button
-                                  type="button"
-                                  className={'mtp-pill' + (!thinking ? ' active' : '')}
-                                  disabled={offline}
-                                  onClick={() => {
-                                    choose(selected, { model, thinking: '' });
-                                    setModelMenuOpen(false);
-                                  }}
-                                >
-                                  默认
-                                </button>
-                              )}
-                              {invalidThinking && (
-                                <button type="button" className="mtp-pill active" disabled>
-                                  {thinking} · 不可用
-                                </button>
-                              )}
-                              {current?.thinking.map((level) => (
-                                <button
-                                  key={level}
-                                  type="button"
-                                  title={thinkingOption(level)}
-                                  className={'mtp-pill' + (thinking === level ? ' active' : '')}
-                                  disabled={offline}
-                                  onClick={() => {
-                                    choose(selected, { model, thinking: level });
-                                    setModelMenuOpen(false);
-                                  }}
-                                >
-                                  {thinkingLabel(level)}
-                                </button>
-                              ))}
+                          {invalidThinking && (
+                            <p className="mtp-thinking-warn">上次档位 {thinking} 不可用，请拖动滑块重选。</p>
+                          )}
+                          {supportsThinking ? (
+                            <div className="mtp-slider-box">
+                              <input
+                                type="range"
+                                className="mtp-slider"
+                                aria-label="思考强度"
+                                aria-valuetext={thinkingName}
+                                min={0}
+                                max={Math.max(0, thinkingStops.length - 1)}
+                                step={1}
+                                value={activeStopIndex}
+                                disabled={offline || thinkingStops.length <= 1}
+                                style={{ '--slider-pct': `${sliderPct}%` } as CSSProperties}
+                                onChange={(e) => {
+                                  const stop = thinkingStops[Number(e.target.value)];
+                                  if (stop) choose(selected, { model, thinking: stop.value });
+                                }}
+                              />
+                              <div className="mtp-slider-ticks" role="group" aria-label="思考强度档位">
+                                {thinkingStops.map((stop, idx) => (
+                                  <button
+                                    key={stop.value || '__default'}
+                                    type="button"
+                                    title={stop.title}
+                                    disabled={offline}
+                                    className={'mtp-tick' + (idx === activeStopIndex ? ' active' : '')}
+                                    onClick={() => choose(selected, { model, thinking: stop.value })}
+                                  >
+                                    {stop.label}
+                                  </button>
+                                ))}
+                              </div>
                             </div>
                           ) : (
-                            <p className="mtp-thinking-note">当前模型无独立思考强度档位（已内置在模型选项中）。</p>
+                            <p className="mtp-thinking-note">当前模型为固定强度，无需额外调节。</p>
                           )}
                         </div>
                       </div>
