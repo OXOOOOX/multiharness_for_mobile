@@ -23,6 +23,7 @@ import {
   ArrowUp,
   ArrowUpRight,
   BarChart2,
+  Brain,
   Check,
   ChevronDown,
   CircleCheck,
@@ -1401,9 +1402,9 @@ export function AssistantView({
                   </label>
                 )}
                 <div className="composer-actions assistant-controls">
-                  <label className="model-select" title="选择主控机上的助理">
+                  <label className="model-select assistant-picker" title={'选择主控机上的助理' + (selected ? ' · ' + assistantNames[selected] : '')}>
                     {selected && <AgentIcon harness={selected} size={18} />}
-                    <span aria-hidden="true">{assistantNames[selected] || '暂无助理'}</span>
+                    <span className="control-label" aria-hidden="true">{assistantNames[selected] || '暂无助理'}</span>
                     <select
                       aria-label="助理"
                       value={selected ?? ''}
@@ -1426,7 +1427,7 @@ export function AssistantView({
                     className="model-select model-choice"
                     title={model ? model + ' · 自动探测到 ' + models.length + ' 个模型' : '未发现可选模型，使用客户端默认模型'}
                   >
-                    <small aria-hidden="true">模型</small>
+                    <small className="control-prefix" aria-hidden="true">模型</small>
                     {selected === 'deepseek' && model && <AgentIcon harness={selected} model={model} size={17} />}
                     <span aria-hidden="true">{modelName}</span>
                     {offline && <small className="job-error">离线</small>}
@@ -1451,12 +1452,17 @@ export function AssistantView({
                     <ChevronDown size={14} />
                   </label>
                   <label
-                    className="model-select"
+                    className={
+                      'model-select thinking-select' +
+                      (thinking ? ' has-value' : '') +
+                      (!supportsThinking && !invalidThinking ? ' is-inactive' : '')
+                    }
                     title={supportsThinking
-                      ? '助理思考强度' + (thinking ? ' · ' + thinking : '') : '当前模型未提供可选的思考强度'}
+                      ? 'Thinking · ' + thinkingName : '当前模型未提供可选的思考强度'}
                   >
-                    <small aria-hidden="true">Thinking</small>
-                    <span aria-hidden="true">{thinkingName}</span>
+                    <Brain size={15} className="thinking-icon" aria-hidden="true" />
+                    <small className="thinking-prefix" aria-hidden="true">Thinking</small>
+                    <span className="thinking-value" aria-hidden="true">{thinkingName}</span>
                     <select
                       aria-label="Thinking"
                       value={thinking}
@@ -1469,9 +1475,9 @@ export function AssistantView({
                     </select>
                     <ChevronDown size={14} />
                   </label>
-                  <label className="model-select" title="选择委派方式">
+                  <label className="model-select mode-select" title={'委派方式 · ' + modeNames[mode]}>
                     <Route size={15} aria-hidden="true" />
-                    <span aria-hidden="true">{modeNames[mode]}</span>
+                    <span className="mode-label" aria-hidden="true">{modeNames[mode]}</span>
                     <select aria-label="委派方式" value={mode} disabled={submitting}
                       onChange={(e) => setMode(e.target.value as AgentMode)}>
                       {Object.entries(modeNames).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
@@ -1480,14 +1486,13 @@ export function AssistantView({
                   </label>
                   <button
                     type="button"
-                    className={'btn ' + (strictNoTrace ? 'ok' : '')}
-                    style={{ minHeight: 34, padding: '4px 8px', fontSize: 12 }}
+                    className={'btn strict-toggle ' + (strictNoTrace ? 'ok' : '')}
                     aria-pressed={strictNoTrace}
                     title="严格无痕：仅在已验证无外部历史留痕时允许执行后台任务"
                     onClick={() => setStrictNoTrace((v) => !v)}
                   >
-                    <EyeOff size={13} />
-                    <span>严格无痕</span>
+                    <EyeOff size={15} aria-hidden="true" />
+                    <span className="strict-label">严格无痕</span>
                   </button>
                   <button className="send" type="submit" disabled={blocked} aria-label="发送任务">
                     {submitting ? <LoaderCircle className="spin" size={18} /> : <ArrowUp size={21} />}
