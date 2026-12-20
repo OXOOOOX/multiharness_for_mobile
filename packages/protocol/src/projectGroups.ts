@@ -1,9 +1,17 @@
 import type { SessionSummary } from './harness.js';
 
+export type ProjectAccessMode = 'readonly' | 'approval_required' | 'workspace_write';
+
 /** An explicit link between directories. It never grants filesystem access. */
 export interface ProjectDirectory {
   hostId: string;
   cwd: string;
+  /** Optional relative subdirectories/paths within cwd to narrow agent search scope. */
+  focusPaths?: string[];
+  /** Optional relative paths within cwd that agents should avoid reading or modifying. */
+  excludePaths?: string[];
+  /** Optional per-host access override; defaults to ProjectGroup.accessMode. */
+  accessMode?: ProjectAccessMode;
 }
 
 export interface ProjectGroup {
@@ -13,6 +21,7 @@ export interface ProjectGroup {
   revision: number;
   isDefault?: boolean;
   note?: string;
+  accessMode?: ProjectAccessMode;
 }
 
 export type EditProjectGroup =
@@ -24,6 +33,7 @@ export type EditProjectGroup =
       revision?: number;
       isDefault?: boolean;
       note?: string;
+      accessMode?: ProjectAccessMode;
     }
   | { action: 'forget'; id: string; revision: number };
 

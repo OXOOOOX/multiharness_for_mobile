@@ -9,7 +9,6 @@ import type {
 import { AgentIcon } from './AgentIcon';
 import {
   ChartNoAxesColumn,
-  FolderGit2,
   Laptop,
   MessageCircle,
   Monitor,
@@ -88,8 +87,6 @@ interface HostBarProps {
   pending: number;
   onSelectHost: (hostId: string) => void;
   onOpenConnect: () => void;
-  workspaceCount?: number;
-  onOpenWorkspaces?: () => void;
   children: React.ReactNode;
 }
 
@@ -101,8 +98,6 @@ export function HostBar({
   pending,
   onSelectHost,
   onOpenConnect,
-  workspaceCount = 0,
-  onOpenWorkspaces,
   children,
 }: HostBarProps) {
   return (
@@ -142,18 +137,6 @@ export function HostBar({
               </button>
             );
           })}
-          {onOpenWorkspaces && (
-            <button
-              type="button"
-              className="workspace-rail-btn"
-              onClick={onOpenWorkspaces}
-              title="统一管理多台设备上的项目工作目录"
-            >
-              <FolderGit2 size={18} />
-              <span>多端工作目录</span>
-              {workspaceCount > 0 && <span className="ws-rail-count">{workspaceCount}</span>}
-            </button>
-          )}
         </section>
         {children}
       </div>

@@ -12,6 +12,8 @@ import {
   type OrcaBinding,
   type OrcaDraft,
   type PatchTransferRecord,
+  type ProjectAccessMode,
+  type ProjectDirectory,
   type SavedSuggestion,
   type ProjectGroup,
   type SourceCapabilityProfile,
@@ -357,6 +359,48 @@ export class SqliteStore {
   // Only the hub edits these labels. Paths are revalidated on the owning device
   // whenever they are used, even if a link was saved while that device was offline.
   editProjectGroup(input: EditProjectGroup): { groups: ProjectGroup[]; saved?: ProjectGroup } {
+    const validAccessModes = new Set<string>(['readonly', 'approval_required', 'workspace_write']);
+    const parseAccessMode = (value: unknown, label: string): ProjectAccessMode | undefined => {
+      if (value === undefined || value === '') return undefined;
+      if (typeof value !== 'string' || !validAccessModes.has(value)) {
+        throw new Error(`${label}无效，仅支持 readonly / approval_required / workspace_write。`);
+      }
+      return value as ProjectAccessMode;
+    };
+    const normalizeRelativePaths = (raw: unknown, label: string): string[] | undefined => {
+      if (raw === undefined) return undefined;
+      if (!Array.isArray(raw) || raw.length > 16) {
+        throw new Error(`${label}最多支持 16 条相对路径。`);
+      }
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const entry of raw) {
+        if (typeof entry !== 'string' || /[\0\r\n]/.test(entry)) {
+          throw new Error(`${label}包含无效字符。`);
+        }
+        const cleaned = entry
+          .trim()
+          .replace(/\\/g, '/')
+          .replace(/^(?:\.\/)+/, '')
+          .replace(/\/+$/, '');
+        if (!cleaned) continue;
+        if (cleaned.length > 200) {
+          throw new Error(`${label}单条路径不能超过 200 个字符。`);
+        }
+        if (cleaned.startsWith('/') || /^[a-z]:/i.test(cleaned)) {
+          throw new Error(`${label}请填写相对于工作根目录的路径，不要使用绝对路径。`);
+        }
+        if (cleaned.split('/').includes('..')) {
+          throw new Error(`${label}不允许包含 .. 越界路径。`);
+        }
+        if (!seen.has(cleaned)) {
+          seen.add(cleaned);
+          out.push(cleaned);
+        }
+      }
+      return out.length ? out : undefined;
+    };
+
     const groups = this.listProjectGroups();
     if (!input || !['save', 'forget'].includes(input.action)) throw new Error('未知的项目操作。');
     if (input.id !== undefined || input.action === 'forget') {
@@ -371,9 +415,10 @@ export class SqliteStore {
         !Array.isArray(input.members) || !input.members.length || input.members.length > 32) {
       throw new Error('请填写项目名称和 1 到 32 个项目目录。');
     }
+    const groupAccessMode = parseAccessMode(input.accessMode, '项目文件权限');
     const occupied = new Set(groups.filter(g => g.id !== input.id).flatMap(g => g.members.map(directoryKey)));
     const hosts = this.listHosts();
-    const members = input.members.map(m => {
+    const members: ProjectDirectory[] = input.members.map(m => {
       const host = hosts.find(h => h.hostId === m?.hostId && h.mode !== 'hub-only');
       if (!host || typeof m.cwd !== 'string' || m.cwd.length > 4096 || /[\0\r\n]/.test(m.cwd)) {
         throw new Error('项目目录或执行设备无效。');
@@ -383,7 +428,16 @@ export class SqliteStore {
       if (!paths.isAbsolute(cwd) || (host.platform === 'win32' && !/^[a-z]:[\\/]|^\\\\/i.test(cwd))) {
         throw new Error('请填写执行设备上的绝对路径。');
       }
-      const member = { hostId: host.hostId, cwd: paths.normalize(cwd) };
+      const focusPaths = normalizeRelativePaths(m.focusPaths, '优先搜索范围');
+      const excludePaths = normalizeRelativePaths(m.excludePaths, '排除路径');
+      const memberAccessMode = parseAccessMode(m.accessMode, '设备文件权限');
+      const member: ProjectDirectory = {
+        hostId: host.hostId,
+        cwd: paths.normalize(cwd),
+        ...(focusPaths ? { focusPaths } : {}),
+        ...(excludePaths ? { excludePaths } : {}),
+        ...(memberAccessMode ? { accessMode: memberAccessMode } : {}),
+      };
       const key = directoryKey(member);
       if (occupied.has(key)) throw new Error('该目录已关联，请先从原项目移除重复目录。');
       occupied.add(key);
@@ -409,6 +463,7 @@ export class SqliteStore {
       revision: input.id ? input.revision! + 1 : 1,
       ...(isDefault ? { isDefault: true } : {}),
       ...(note ? { note } : {}),
+      ...(groupAccessMode ? { accessMode: groupAccessMode } : {}),
     };
     this.db.prepare('INSERT INTO project_groups (id,payload) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload')
       .run(saved.id, JSON.stringify(saved));

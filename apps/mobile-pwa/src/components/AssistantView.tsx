@@ -46,6 +46,7 @@ import {
 } from 'lucide-react';
 import { navigation, platformLabel } from './HostBar';
 import { AgentIcon, brandStyle } from './AgentIcon';
+import { accessModeShort } from './WorkspaceManagerModal';
 import {
   clearDraft,
   loadDraft,
@@ -219,7 +220,9 @@ interface AssistantProps {
   onNew: () => void;
   sessions: SessionSummary[];
   groups?: ProjectGroup[];
-  onOpenWorkspaces?: () => void;
+  activeProjectId?: string | null;
+  onSelectProject?: (id: string | null) => void;
+  onOpenWorkspaces?: (opts?: { editId?: string | null; create?: boolean }) => void;
   onNative: (job: AssistantJob, session?: SessionSummary) => void;
 }
 
@@ -231,7 +234,7 @@ interface JobApprovalProps {
   onResolve: AssistantProps['onResolve'];
 }
 
-function JobApproval({ job, approval, target, connected, onResolve }: JobApprovalProps) {
+function JobApproval({ job, approval, target, groups = [], connected, onResolve }: JobApprovalProps & { groups?: ProjectGroup[] }) {
   const [resolving, setResolving] = useState(false);
   const [error, setError] = useState('');
   const plan = job.plan;
@@ -295,6 +298,22 @@ function JobApproval({ job, approval, target, connected, onResolve }: JobApprova
         </dd>
         {plan.kind === 'agent' && plan.mode === 'native' && (
           <>
+            {plan.projectGroupId && (() => {
+              const g = groups.find((x) => x.id === plan.projectGroupId);
+              const member = g?.members.find((m) => m.hostId === plan.hostId);
+              const effectiveAccess = member?.accessMode ?? g?.accessMode ?? 'approval_required';
+              return (
+                <>
+                  <dt>所属项目</dt>
+                  <dd>
+                    {g?.name || plan.projectGroupId}
+                    <span className={'ws-perm-badge ' + effectiveAccess} style={{ marginLeft: 6 }}>
+                      {accessModeShort[effectiveAccess]}
+                    </span>
+                  </dd>
+                </>
+              );
+            })()}
             <dt>项目目录</dt><dd className="mono">{plan.cwd || target?.nativeCwd}</dd>
             <dt>权限</dt><dd>在目标项目中启动原生 Agent，可能修改文件。工具授权请求会单独显示。</dd>
           </>
@@ -921,6 +940,8 @@ export function AssistantView({
   onNew,
   sessions,
   groups = [],
+  activeProjectId,
+  onSelectProject,
   onOpenWorkspaces,
   onNative,
 }: AssistantProps) {
@@ -932,8 +953,18 @@ export function AssistantView({
   const [mode, setMode] = useState<AgentMode>(seed ? 'native' : latest?.mode ?? 'auto');
   const [strictNoTrace, setStrictNoTrace] = useState(false);
   const [cwd, setCwd] = useState(orcaDraft?.cwd ?? seed?.cwd ?? latest?.cwd ?? '');
-  const [projectGroupId, setProjectGroupId] = useState(latest?.projectGroupId ?? '');
+  const [projectGroupId, setProjectGroupId] = useState(activeProjectId ?? latest?.projectGroupId ?? '');
   const [customPathOpen, setCustomPathOpen] = useState(Boolean(orcaDraft?.cwd || seed?.cwd || latest?.cwd));
+
+  useEffect(() => {
+    if (activeProjectId !== undefined) {
+      setProjectGroupId(activeProjectId ?? '');
+      if (activeProjectId) {
+        setCwd('');
+        setCustomPathOpen(false);
+      }
+    }
+  }, [activeProjectId]);
   const [editingJobId, setEditingJobId] = useState<string | null>(null);
   const [editedGoal, setEditedGoal] = useState('');
   const [turnBusyId, setTurnBusyId] = useState<string | null>(null);
@@ -1250,7 +1281,7 @@ export function AssistantView({
             setDraft('');
             setMode('auto');
             setCwd('');
-            setProjectGroupId('');
+            setProjectGroupId(activeProjectId ?? '');
             setCustomPathOpen(false);
             setError('');
             setEditingJobId(null);
@@ -1728,6 +1759,7 @@ export function AssistantView({
                             job={job}
                             approval={approvals.find((a) => a.id === job.approvalId)}
                             target={jobTarget(job, hosts)}
+                            groups={groups}
                             onResolve={onResolve}
                             connected={connected}
                           />
@@ -1782,26 +1814,31 @@ export function AssistantView({
                             setProjectGroupId('');
                             setCwd('');
                             setCustomPathOpen(false);
+                            onSelectProject?.(null);
                           } else if (val === '__custom__') {
                             setProjectGroupId('');
                             setCustomPathOpen(true);
+                            onSelectProject?.(null);
                           } else if (val.startsWith('group:')) {
-                            setProjectGroupId(val.slice('group:'.length));
+                            const nextId = val.slice('group:'.length);
+                            setProjectGroupId(nextId);
                             setCwd('');
                             setCustomPathOpen(false);
+                            onSelectProject?.(nextId);
                           } else if (val.startsWith('dir:')) {
                             const rest = val.slice('dir:'.length);
                             const sep = rest.indexOf('::');
                             setProjectGroupId('');
                             setCwd(rest.slice(sep + 2));
                             setCustomPathOpen(true);
+                            onSelectProject?.(null);
                           }
                         }}
                       >
-                        <option value="">默认目录（按设备自动匹配）</option>
+                        <option value="">默认项目（按设备自动匹配）</option>
                         {groups.map((g) => (
                           <option key={g.id} value={`group:${g.id}`}>
-                            [多端] {g.name}{g.isDefault ? ' · 默认' : ''} ({g.members.length} 端)
+                            [项目] {g.name}{g.isDefault ? ' · 默认' : ''} ({g.members.length} 端)
                           </option>
                         ))}
                         {groups.flatMap((g) =>
@@ -1820,24 +1857,39 @@ export function AssistantView({
                         <button
                           type="button"
                           className="btn workspace-manage-btn"
-                          aria-label="管理多端工作目录"
-                          onClick={onOpenWorkspaces}
+                          aria-label="管理项目与工作目录"
+                          onClick={() =>
+                            onOpenWorkspaces(projectGroupId ? { editId: projectGroupId } : undefined)
+                          }
                         >
-                          管理
+                          {projectGroupId ? '设置' : '管理'}
                         </button>
                       )}
                     </div>
                     {projectGroupId && !customPathOpen && (() => {
                       const activeGroup = groups.find((g) => g.id === projectGroupId);
                       if (!activeGroup) return null;
+                      const gAccess = activeGroup.accessMode ?? 'approval_required';
                       return (
                         <div className="workspace-pills">
+                          <span className={'ws-perm-badge ' + gAccess}>
+                            {accessModeShort[gAccess]}
+                          </span>
                           {activeGroup.members.map((m) => {
                             const hName = hosts.find((h) => h.hostId === m.hostId)?.name ?? m.hostId;
                             const leaf = m.cwd.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || m.cwd;
+                            const focusHint = m.focusPaths?.length ? ` · 范围 ${m.focusPaths.join('/')}` : '';
                             return (
-                              <span key={`${m.hostId}:${m.cwd}`} className="badge" title={m.cwd}>
-                                {hName} · {leaf}
+                              <span
+                                key={`${m.hostId}:${m.cwd}`}
+                                className="badge"
+                                title={
+                                  m.cwd +
+                                  (m.focusPaths?.length ? `\n范围：${m.focusPaths.join(', ')}` : '') +
+                                  (m.excludePaths?.length ? `\n排除：${m.excludePaths.join(', ')}` : '')
+                                }
+                              >
+                                {hName} · {leaf}{focusHint}
                               </span>
                             );
                           })}

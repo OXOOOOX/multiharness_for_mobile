@@ -432,3 +432,117 @@ test('editProjectGroup tracks default/note and JobCoordinator resolves workspace
   assert.equal(j4?.status, 'failed');
   assert.match(j4?.error ?? '', /尚未在 Mac 上绑定工作目录/);
 });
+
+test('editProjectGroup validates scope/permissions and JobCoordinator injects workspace constraints', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-ws-scope-'));
+  const store = new SqliteStore(path.join(dir, 'db.sqlite'));
+  const host = makeHost();
+  store.upsertHost(host);
+
+  assert.throws(
+    () =>
+      store.editProjectGroup({
+        action: 'save',
+        name: 'BadTraversal',
+        members: [{ hostId: 'mac-hub', cwd: '/work/bad', focusPaths: ['../secret'] }],
+      }),
+    /越界路径/,
+  );
+  assert.throws(
+    () =>
+      store.editProjectGroup({
+        action: 'save',
+        name: 'BadAbs',
+        members: [{ hostId: 'mac-hub', cwd: '/work/bad', excludePaths: ['/etc/passwd'] }],
+      }),
+    /相对/,
+  );
+
+  const scoped = store.editProjectGroup({
+    action: 'save',
+    name: 'ScopedApp',
+    accessMode: 'readonly',
+    members: [
+      {
+        hostId: 'mac-hub',
+        cwd: '/work/scoped',
+        focusPaths: ['./packages/daemon/', 'docs/'],
+        excludePaths: ['dist', 'node_modules', '.env'],
+      },
+    ],
+  }).saved!;
+
+  assert.equal(scoped.accessMode, 'readonly');
+  assert.deepEqual(scoped.members[0].focusPaths, ['packages/daemon', 'docs']);
+  assert.deepEqual(scoped.members[0].excludePaths, ['dist', 'node_modules', '.env']);
+
+  const plain = store.editProjectGroup({
+    action: 'save',
+    name: 'PlainApp',
+    members: [{ hostId: 'mac-hub', cwd: '/work/plain' }],
+  }).saved!;
+
+  const coordinator = new JobCoordinator({
+    hubHostId: 'mac-hub',
+    store,
+    approvals: new ApprovalGate(store),
+    hosts: () => [host],
+    publish: () => {},
+    dispatch: async () => undefined,
+    plan: async (input) => ({
+      kind: 'agent',
+      hostId: 'mac-hub',
+      harness: 'codex',
+      mode: 'native',
+      prompt: input.goal,
+      message: '原生执行',
+    }),
+  });
+  t.after(async () => {
+    await coordinator.close();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  const waitDone = async (jobId: string) => {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      const current = store.getJob(jobId);
+      if (current && current.status !== 'planning') return current;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    return store.getJob(jobId);
+  };
+
+  const jScoped = await waitDone(
+    coordinator.submit({
+      requestId: 'ws_scoped_1',
+      goal: 'find token bug',
+      assistant: 'codex',
+      mode: 'native',
+      projectGroupId: scoped.id,
+    }).id,
+  );
+  assert.equal(jScoped?.status, 'awaiting_approval');
+  if (jScoped?.plan?.kind === 'agent') {
+    assert.match(jScoped.plan.prompt, /\[MultiHarness 项目工作区约束\]/);
+    assert.match(jScoped.plan.prompt, /仅只读/);
+    assert.match(jScoped.plan.prompt, /packages\/daemon, docs/);
+    assert.match(jScoped.plan.prompt, /dist, node_modules, \.env/);
+    assert.match(jScoped.plan.prompt, /find token bug$/);
+  }
+
+  const jPlain = await waitDone(
+    coordinator.submit({
+      requestId: 'ws_plain_1',
+      goal: 'plain prompt',
+      assistant: 'codex',
+      mode: 'native',
+      projectGroupId: plain.id,
+    }).id,
+  );
+  assert.equal(jPlain?.status, 'awaiting_approval');
+  if (jPlain?.plan?.kind === 'agent') {
+    assert.equal(jPlain.plan.prompt, 'plain prompt');
+  }
+});

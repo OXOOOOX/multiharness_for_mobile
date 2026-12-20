@@ -27,7 +27,7 @@ import type {
   SubmitJobInput,
   UsageAggregate,
 } from '@multiharness/protocol';
-import { Menu, X } from 'lucide-react';
+import { FolderGit2, Menu, Pencil, Plus, Settings2, X } from 'lucide-react';
 import {
   MultiHarnessApi,
   loadConnectionConfig,
@@ -37,7 +37,7 @@ import {
 import { HostBar, HostDetail, navigation, type TabKey } from './components/HostBar';
 import { AssistantView } from './components/AssistantView';
 import { ConnectModal } from './components/ConnectModal';
-import { WorkspaceManagerModal } from './components/WorkspaceManagerModal';
+import { WorkspaceManagerModal, accessModeShort } from './components/WorkspaceManagerModal';
 import { BotLinks } from './components/BotPanel';
 import { ProjectSessions } from './components/ProjectSessions';
 import type { NativeLink } from './components/NativeSessions';
@@ -101,7 +101,12 @@ function Workspace({
   const [orcaDraft, setOrcaDraft] = useState<OrcaDraft | null>(null);
   const [nativeLink, setNativeLink] = useState<NativeLink>();
   const [showConnectModal, setShowConnectModal] = useState(false);
-  const [showWorkspaces, setShowWorkspaces] = useState(false);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [workspaceModal, setWorkspaceModal] = useState<{
+    open: boolean;
+    editId?: string | null;
+    create?: boolean;
+  }>({ open: false });
   const [bannerError, setBannerError] = useState<string | null>(null);
 
   const [hosts, setHosts] = useState<HostInfo[]>([]);
@@ -303,18 +308,24 @@ function Workspace({
   }, [wsStatus, api]);
 
   useEffect(() => {
-    if (!deviceId && !showConnectModal && !showWorkspaces && !showNav) return;
+    if (activeProjectId && !groups.some((g) => g.id === activeProjectId)) {
+      setActiveProjectId(null);
+    }
+  }, [activeProjectId, groups]);
+
+  useEffect(() => {
+    if (!deviceId && !showConnectModal && !workspaceModal.open && !showNav) return;
     const close = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setDeviceId(null);
         setShowConnectModal(false);
-        setShowWorkspaces(false);
+        setWorkspaceModal({ open: false });
         setShowNav(false);
       }
     };
     window.addEventListener('keydown', close);
     return () => window.removeEventListener('keydown', close);
-  }, [deviceId, showConnectModal, showWorkspaces, showNav]);
+  }, [deviceId, showConnectModal, workspaceModal.open, showNav]);
 
   useEffect(() => {
     if (!activeSessionId) return;
@@ -441,11 +452,6 @@ function Workspace({
           setShowConnectModal(true);
           setShowNav(false);
         }}
-        workspaceCount={groups.length}
-        onOpenWorkspaces={() => {
-          setShowWorkspaces(true);
-          setShowNav(false);
-        }}
       >
         <BotLinks
           bots={bots}
@@ -456,33 +462,160 @@ function Workspace({
         />
         {tab === 'sessions' ? (
           <div ref={setProjectRail} />
-        ) : (
-          <section className="rail-group history">
-            <h2>最近对话</h2>
-            {!threads.length && <p className="rail-note">暂无对话</p>}
-            {threads.map((turns) => {
-              const first = turns[0];
-              const latest = turns[turns.length - 1];
-              return (
+        ) : (() => {
+          const threadProjectOf = (turns: AssistantJob[]) => {
+            for (let i = turns.length - 1; i >= 0; i--) {
+              const j = turns[i];
+              if (j.projectGroupId) return j.projectGroupId;
+              if (j.plan?.kind === 'agent' && j.plan.projectGroupId) return j.plan.projectGroupId;
+            }
+            return undefined;
+          };
+          const activeProject = activeProjectId
+            ? groups.find((g) => g.id === activeProjectId)
+            : undefined;
+          const filteredThreads = activeProject
+            ? threads.filter((turns) => threadProjectOf(turns) === activeProject.id)
+            : threads;
+          const countForProject = (gid: string) =>
+            threads.filter((turns) => threadProjectOf(turns) === gid).length;
+          return (
+            <>
+              <section className="rail-group projects-rail">
+                <div className="rail-group-head">
+                  <h2>项目</h2>
+                  <div className="rail-head-actions">
+                    <button
+                      type="button"
+                      className="rail-mini-btn"
+                      title="新建项目"
+                      aria-label="新建项目"
+                      onClick={() => {
+                        setWorkspaceModal({ open: true, create: true });
+                        setShowNav(false);
+                      }}
+                    >
+                      <Plus size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="rail-mini-btn"
+                      title="管理全部项目与工作目录"
+                      aria-label="管理项目"
+                      onClick={() => {
+                        setWorkspaceModal({ open: true });
+                        setShowNav(false);
+                      }}
+                    >
+                      <Settings2 size={14} />
+                    </button>
+                  </div>
+                </div>
                 <button
-                  key={first.threadId}
-                  title={first.goal}
-                  aria-current={tab === 'assistant' && threadId === first.threadId ? 'true' : undefined}
+                  type="button"
+                  aria-current={tab === 'assistant' && !activeProjectId ? 'true' : undefined}
                   onClick={() => {
                     navigate('assistant');
-                    setThreadId(first.threadId);
+                    setActiveProjectId(null);
                   }}
                 >
-                  <span>{first.goal}</span>
-                  {latest.status === 'awaiting_approval' && <span className="dot warn" aria-label="待审批" />}
-                  {['planning', 'dispatching', 'running'].includes(latest.status) && (
-                    <span className="dot busy" aria-label="进行中" />
-                  )}
+                  <span>全部对话</span>
+                  <span className="ws-rail-count">{threads.length}</span>
                 </button>
-              );
-            })}
-          </section>
-        )}
+                {groups.length === 0 ? (
+                  <button
+                    type="button"
+                    className="workspace-rail-btn"
+                    onClick={() => {
+                      setWorkspaceModal({ open: true, create: true });
+                      setShowNav(false);
+                    }}
+                  >
+                    <Plus size={15} />
+                    <span>新建第一个项目</span>
+                  </button>
+                ) : (
+                  groups.map((g) => {
+                    const gAccess = g.accessMode;
+                    const gCount = countForProject(g.id);
+                    return (
+                      <div key={g.id} className="project-rail-row">
+                        <button
+                          type="button"
+                          className="project-rail-main"
+                          title={g.note || g.name}
+                          aria-current={tab === 'assistant' && activeProjectId === g.id ? 'true' : undefined}
+                          onClick={() => {
+                            navigate('assistant');
+                            setActiveProjectId(g.id);
+                            setSeed(undefined);
+                            setOrcaDraft(null);
+                            const matching = threads
+                              .filter((turns) => threadProjectOf(turns) === g.id)
+                              .sort((a, b) =>
+                                b[b.length - 1].updatedAt.localeCompare(a[a.length - 1].updatedAt),
+                              );
+                            setThreadId(matching[0]?.[0].threadId ?? null);
+                          }}
+                        >
+                          <FolderGit2 size={15} className="project-rail-icon" aria-hidden="true" />
+                          <span className="project-rail-name">{g.name}</span>
+                          {gAccess && gAccess !== 'approval_required' && (
+                            <span className={'ws-perm-mini ' + gAccess}>
+                              {accessModeShort[gAccess]}
+                            </span>
+                          )}
+                          {gCount > 0 && <span className="ws-rail-count">{gCount}</span>}
+                        </button>
+                        <button
+                          type="button"
+                          className="project-rail-edit"
+                          aria-label={`编辑项目 ${g.name}`}
+                          title="编辑目录、权限与检索范围"
+                          onClick={() => {
+                            setWorkspaceModal({ open: true, editId: g.id });
+                            setShowNav(false);
+                          }}
+                        >
+                          <Pencil size={13} />
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
+              </section>
+              <section className="rail-group history">
+                <h2>{activeProject ? `项目对话 · ${activeProject.name}` : '最近对话'}</h2>
+                {!filteredThreads.length && (
+                  <p className="rail-note">
+                    {activeProject ? '该项目暂无对话，直接在右侧开始提问' : '暂无对话'}
+                  </p>
+                )}
+                {filteredThreads.map((turns) => {
+                  const first = turns[0];
+                  const latest = turns[turns.length - 1];
+                  return (
+                    <button
+                      key={first.threadId}
+                      title={first.goal}
+                      aria-current={tab === 'assistant' && threadId === first.threadId ? 'true' : undefined}
+                      onClick={() => {
+                        navigate('assistant');
+                        setThreadId(first.threadId);
+                      }}
+                    >
+                      <span>{first.goal}</span>
+                      {latest.status === 'awaiting_approval' && <span className="dot warn" aria-label="待审批" />}
+                      {['planning', 'dispatching', 'running'].includes(latest.status) && (
+                        <span className="dot busy" aria-label="进行中" />
+                      )}
+                    </button>
+                  );
+                })}
+              </section>
+            </>
+          );
+        })()}
       </HostBar>
       <main className="main-area">
         {tab === 'assistant' ? (
@@ -501,7 +634,9 @@ function Workspace({
             experiments={experiments}
             sessions={sessions}
             groups={groups}
-            onOpenWorkspaces={() => setShowWorkspaces(true)}
+            activeProjectId={activeProjectId}
+            onSelectProject={setActiveProjectId}
+            onOpenWorkspaces={(opts) => setWorkspaceModal({ open: true, ...opts })}
             onPlanUpdated={(plan) => setPlans((prev) => upsertById(prev, plan, (p) => p.planId, true))}
             onExperimentUpdated={(exp) =>
               setExperiments((prev) => upsertById(prev, exp, (e) => e.experimentId, true))
@@ -666,13 +801,15 @@ function Workspace({
           onClose={() => setShowConnectModal(false)}
         />
       )}
-      {showWorkspaces && (
+      {workspaceModal.open && (
         <WorkspaceManagerModal
           api={api}
           hosts={hosts}
           groups={groups}
+          initialEditGroupId={workspaceModal.editId ?? null}
+          startInCreate={Boolean(workspaceModal.create)}
           onGroupsUpdated={setGroups}
-          onClose={() => setShowWorkspaces(false)}
+          onClose={() => setWorkspaceModal({ open: false })}
         />
       )}
     </div>

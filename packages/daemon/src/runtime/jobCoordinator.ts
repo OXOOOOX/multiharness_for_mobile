@@ -9,6 +9,7 @@ import type {
   JobDispatch,
   JobExecution,
   JobStatus,
+  ProjectDirectory,
   ProjectGroup,
   RewindAssistantThreadInput,
   SourceKind,
@@ -68,6 +69,39 @@ function computePlanDigest(plan: AssistantPlan): string {
 
 // Only a user or the chosen computer can supply the project directory. Bind
 // this before approval so reconnects always use the same host, mode and path.
+const PROJECT_SCOPE_HEADER = '[MultiHarness 项目工作区约束]';
+
+function applyProjectScopeToPrompt(
+  prompt: string,
+  group: ProjectGroup,
+  member: ProjectDirectory,
+): string {
+  const effectiveAccess = member.accessMode ?? group.accessMode;
+  const hasFocus = Boolean(member.focusPaths?.length);
+  const hasExclude = Boolean(member.excludePaths?.length);
+  if (effectiveAccess !== 'readonly' && !hasFocus && !hasExclude) {
+    return prompt;
+  }
+  if (prompt.startsWith(PROJECT_SCOPE_HEADER)) {
+    return prompt;
+  }
+  const lines = [
+    PROJECT_SCOPE_HEADER,
+    `- 项目：${group.name}`,
+    `- 工作根目录：${member.cwd}`,
+    ...(effectiveAccess === 'readonly'
+      ? ['- 文件权限：仅只读（严禁修改、创建或删除任何文件）']
+      : effectiveAccess === 'approval_required'
+        ? ['- 文件权限：修改文件前须经确认']
+        : effectiveAccess === 'workspace_write'
+          ? ['- 文件权限：仅限该项目工作根目录内读写']
+          : []),
+    ...(hasFocus ? [`- 优先搜索范围（缩小检索）：${member.focusPaths!.join(', ')}`] : []),
+    ...(hasExclude ? [`- 排除/禁访路径：${member.excludePaths!.join(', ')}`] : []),
+  ];
+  return `${lines.join('\n')}\n\n${prompt}`;
+}
+
 function bindPlan(
   job: AssistantJob,
   proposal: JobDispatch['plan'],
@@ -83,10 +117,16 @@ function bindPlan(
   if (proposal.mode && proposal.mode !== mode) throw new Error('助理计划与指定的执行模式不一致，请重新提交。');
   const agent = target.harnesses.find(h => h.kind === proposal.harness && h.available);
   if (!agent || (mode === 'native' && !agent.acp)) throw new Error('所选设备不支持该 Agent 或执行模式。');
-  if (mode === 'background') return { ...proposal, mode };
+  if (mode === 'background') {
+    const matchedGroupId = job.projectGroupId && projectGroups.some(g => g.id === job.projectGroupId)
+      ? job.projectGroupId
+      : proposal.projectGroupId;
+    return { ...proposal, mode, ...(matchedGroupId ? { projectGroupId: matchedGroupId } : {}) };
+  }
 
   let cwd = job.cwd;
-  let resolvedGroupId: string | undefined;
+  let resolvedGroup: ProjectGroup | undefined;
+  let resolvedMember: ProjectDirectory | undefined;
   if (!cwd && job.projectGroupId) {
     const group = projectGroups.find(g => g.id === job.projectGroupId);
     const member = group?.members.find(m => m.hostId === target.hostId);
@@ -96,14 +136,16 @@ function bindPlan(
       );
     }
     cwd = member.cwd;
-    resolvedGroupId = group!.id;
+    resolvedGroup = group;
+    resolvedMember = member;
   }
   if (!cwd && proposal.projectGroupId) {
     const group = projectGroups.find(g => g.id === proposal.projectGroupId);
     const member = group?.members.find(m => m.hostId === target.hostId);
     if (member) {
       cwd = member.cwd;
-      resolvedGroupId = group!.id;
+      resolvedGroup = group;
+      resolvedMember = member;
     }
   }
   if (!cwd) {
@@ -111,12 +153,23 @@ function bindPlan(
     const member = defaultGroup?.members.find(m => m.hostId === target.hostId);
     if (member) {
       cwd = member.cwd;
-      resolvedGroupId = defaultGroup!.id;
+      resolvedGroup = defaultGroup;
+      resolvedMember = member;
     }
   }
   if (!cwd) cwd = target.nativeCwd;
   if (!isProjectPath(cwd, target.platform)) throw new Error('请为原生会话指定执行设备上的绝对项目路径。');
-  return { ...proposal, mode, cwd, ...(resolvedGroupId ? { projectGroupId: resolvedGroupId } : {}) };
+  const scopedPrompt =
+    resolvedGroup && resolvedMember
+      ? applyProjectScopeToPrompt(proposal.prompt, resolvedGroup, resolvedMember)
+      : proposal.prompt;
+  return {
+    ...proposal,
+    prompt: scopedPrompt,
+    mode,
+    cwd,
+    ...(resolvedGroup ? { projectGroupId: resolvedGroup.id } : {}),
+  };
 }
 
 export class JobCoordinator {
