@@ -905,6 +905,8 @@ export function AssistantView({
   const [error, setError] = useState('');
   const [inspecting, setInspecting] = useState('');
   const [showInspector, setShowInspector] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const modelMenuRef = useRef<HTMLDivElement>(null);
   const [activePanel, setActivePanel] = useState<'chat' | 'plans' | 'experiments'>('chat');
 
   // Multi-subtask Plan composer state
@@ -985,6 +987,28 @@ export function AssistantView({
       try { localStorage.setItem(storageKey, JSON.stringify(next)); } catch { /* Memory only. */ }
     }
   };
+
+  useEffect(() => {
+    if (submitting) setModelMenuOpen(false);
+  }, [submitting]);
+
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) {
+        setModelMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setModelMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [modelMenuOpen]);
 
   // A discovery refresh must not silently change what the composer will send.
   useEffect(() => {
@@ -1601,7 +1625,10 @@ export function AssistantView({
                       aria-label="助理"
                       value={selected ?? ''}
                       disabled={!available.length || submitting}
-                      onChange={(e) => choose(e.target.value as AssistantKind)}
+                      onChange={(e) => {
+                        setModelMenuOpen(false);
+                        choose(e.target.value as AssistantKind);
+                      }}
                     >
                       {!selected && <option value="">暂无助理</option>}
                       {selected && !harness && <option value={selected} disabled>{assistantNames[selected]} · 不可用</option>}
@@ -1615,58 +1642,158 @@ export function AssistantView({
                     </select>
                     <ChevronDown size={14} />
                   </label>
-                  <label
-                    className="model-select model-choice"
-                    title={model ? model + ' · 自动探测到 ' + models.length + ' 个模型' : '未发现可选模型，使用客户端默认模型'}
-                  >
-                    <small className="control-prefix" aria-hidden="true">模型</small>
-                    {selected === 'deepseek' && model && <AgentIcon harness={selected} model={model} size={17} />}
-                    <span aria-hidden="true">{modelName}</span>
-                    {offline && <small className="job-error">离线</small>}
-                    <select
-                      aria-label="模型"
-                      value={model}
-                      disabled={submitting || !harness || (!models.length && !model)}
-                      onChange={e => {
-                        const next = models.find(m => m.id === e.target.value);
-                        choose(selected, { model: next?.id || '', thinking: next?.defaultThinking || '' });
-                      }}
+                  <div className="model-thinking-wrap" ref={modelMenuRef}>
+                    <button
+                      type="button"
+                      className={
+                        'model-select model-thinking-trigger' +
+                        (modelMenuOpen ? ' is-open' : '') +
+                        (thinking ? ' has-thinking' : '') +
+                        (offline || invalidModel || invalidThinking ? ' has-warning' : '')
+                      }
+                      aria-haspopup="dialog"
+                      aria-expanded={modelMenuOpen}
+                      aria-label="模型与思考强度"
+                      disabled={submitting || !harness || (!models.length && !model && !supportsThinking && !invalidThinking)}
+                      title={
+                        (model ? `${modelName}` : '客户端默认模型') +
+                        (supportsThinking ? ` · 思考强度：${thinkingName}` : '') +
+                        (models.length ? `（已探测 ${models.length} 个模型）` : '')
+                      }
+                      onClick={() => setModelMenuOpen((v) => !v)}
                     >
-                      {(!models.length || !model) && <option value="">客户端默认</option>}
-                      {invalidModel && <option value={model} disabled>{model} · 不可用</option>}
-                      {models.map(m => (
-                        <option key={m.id} value={m.id} disabled={m.available === false}
-                          style={brandStyle(selected, m.id)} title={m.id}>
-                          {m.label || m.id}{m.available === false ? ' · 离线' : ''}
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown size={14} />
-                  </label>
-                  <label
-                    className={
-                      'model-select thinking-select' +
-                      (thinking ? ' has-value' : '') +
-                      (!supportsThinking && !invalidThinking ? ' is-inactive' : '')
-                    }
-                    title={supportsThinking
-                      ? 'Thinking · ' + thinkingName : '当前模型未提供可选的思考强度'}
-                  >
-                    <Brain size={15} className="thinking-icon" aria-hidden="true" />
-                    <small className="thinking-prefix" aria-hidden="true">Thinking</small>
-                    <span className="thinking-value" aria-hidden="true">{thinkingName}</span>
-                    <select
-                      aria-label="Thinking"
-                      value={thinking}
-                      disabled={submitting || offline || !current || (!supportsThinking && !invalidThinking)}
-                      onChange={e => choose(selected, { model, thinking: e.target.value })}
-                    >
-                      {(!current?.defaultThinking || !thinking) && <option value="">客户端默认</option>}
-                      {invalidThinking && <option value={thinking} disabled>{thinking} · 不可用</option>}
-                      {current?.thinking.map(level => <option key={level} value={level}>{thinkingOption(level)}</option>)}
-                    </select>
-                    <ChevronDown size={14} />
-                  </label>
+                      {selected === 'deepseek' && model ? (
+                        <AgentIcon harness={selected} model={model} size={17} />
+                      ) : (
+                        <Brain size={15} className="thinking-icon" aria-hidden="true" />
+                      )}
+                      <span className="model-thinking-label">{modelName}</span>
+                      {(supportsThinking && thinking) || invalidThinking ? (
+                        <small className={'thinking-chip' + (invalidThinking ? ' job-error' : '')}>{thinkingName}</small>
+                      ) : null}
+                      {offline && <small className="job-error">离线</small>}
+                      <ChevronDown size={14} className="picker-caret" aria-hidden="true" />
+                    </button>
+
+                    {modelMenuOpen && (
+                      <div className="model-thinking-popover" role="dialog" aria-label="选择模型与思考强度">
+                        <div className="mtp-head">
+                          <span className="mtp-title">
+                            <Brain size={14} aria-hidden="true" />
+                            <strong>模型与思考强度</strong>
+                          </span>
+                          <span className="mtp-meta">{models.length ? `${models.length} 个模型` : '默认'}</span>
+                          <button
+                            type="button"
+                            className="icon-button mtp-close"
+                            aria-label="关闭模型面板"
+                            onClick={() => setModelMenuOpen(false)}
+                          >
+                            <X size={14} />
+                          </button>
+                        </div>
+
+                        <div className="mtp-models" role="listbox" aria-label="模型列表">
+                          {(!models.length || !model) && (
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={!model}
+                              className={'mtp-model-item' + (!model ? ' active' : '')}
+                              onClick={() => {
+                                choose(selected, { model: '', thinking: '' });
+                                setModelMenuOpen(false);
+                              }}
+                            >
+                              <span className="mtp-model-name">客户端默认</span>
+                              {!model && <Check size={14} className="mtp-check" />}
+                            </button>
+                          )}
+                          {invalidModel && (
+                            <button type="button" role="option" aria-selected className="mtp-model-item active" disabled>
+                              <span className="mtp-model-name">{model} · 不可用</span>
+                            </button>
+                          )}
+                          {models.map((m) => {
+                            const isSelected = m.id === model;
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                role="option"
+                                aria-selected={isSelected}
+                                disabled={m.available === false}
+                                title={m.id}
+                                className={'mtp-model-item' + (isSelected ? ' active' : '')}
+                                onClick={() => {
+                                  choose(selected, { model: m.id, thinking: m.defaultThinking || '' });
+                                  if (!m.thinking.length) setModelMenuOpen(false);
+                                }}
+                              >
+                                {selected === 'deepseek' && <AgentIcon harness={selected} model={m.id} size={16} />}
+                                <span className="mtp-model-name">
+                                  {m.label || m.id}
+                                  {m.available === false ? ' · 离线' : ''}
+                                </span>
+                                {m.thinking.length > 0 && (
+                                  <small className="mtp-effort-badge">
+                                    {m.defaultThinking ? thinkingLabel(m.defaultThinking) : `${m.thinking.length}档`}
+                                  </small>
+                                )}
+                                {isSelected && <Check size={14} className="mtp-check" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <div className="mtp-thinking">
+                          <div className="mtp-thinking-head">
+                            <span>思考强度</span>
+                            <small>{supportsThinking ? thinkingName : '随模型设定'}</small>
+                          </div>
+                          {supportsThinking || invalidThinking ? (
+                            <div className="mtp-thinking-pills" role="group" aria-label="思考强度">
+                              {(!current?.defaultThinking || !thinking) && (
+                                <button
+                                  type="button"
+                                  className={'mtp-pill' + (!thinking ? ' active' : '')}
+                                  disabled={offline}
+                                  onClick={() => {
+                                    choose(selected, { model, thinking: '' });
+                                    setModelMenuOpen(false);
+                                  }}
+                                >
+                                  默认
+                                </button>
+                              )}
+                              {invalidThinking && (
+                                <button type="button" className="mtp-pill active" disabled>
+                                  {thinking} · 不可用
+                                </button>
+                              )}
+                              {current?.thinking.map((level) => (
+                                <button
+                                  key={level}
+                                  type="button"
+                                  title={thinkingOption(level)}
+                                  className={'mtp-pill' + (thinking === level ? ' active' : '')}
+                                  disabled={offline}
+                                  onClick={() => {
+                                    choose(selected, { model, thinking: level });
+                                    setModelMenuOpen(false);
+                                  }}
+                                >
+                                  {thinkingLabel(level)}
+                                </button>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="mtp-thinking-note">当前模型无独立思考强度档位（已内置在模型选项中）。</p>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   <label className="model-select mode-select" title={'委派方式 · ' + modeNames[mode]}>
                     <Route size={15} aria-hidden="true" />
                     <span className="mode-label" aria-hidden="true">{modeNames[mode]}</span>
