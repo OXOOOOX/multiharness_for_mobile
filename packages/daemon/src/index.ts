@@ -215,6 +215,7 @@ export async function createDaemon(
   const coordinator = new JobCoordinator({
     store,
     plan: planner,
+    resolveAntigravityContext: (goal, history) => antigravity.readAuthorizedContextForAssistant(goal, history),
     hubHostId: config.hostId,
     approvals: approvalGate,
     hosts: listHosts,
@@ -1058,7 +1059,7 @@ export async function createDaemon(
       }),
       editAntigravityBinding: (input) => {
         const action = input.action;
-        if (action === 'register') {
+        if (action === 'register' || action === 'bind') {
           antigravity.registerBinding({
             bindingId: typeof input.bindingId === 'string' ? input.bindingId : undefined,
             hostId: typeof input.hostId === 'string' ? input.hostId : undefined,
@@ -1067,8 +1068,12 @@ export async function createDaemon(
             allowedTranscriptRoot: String(input.allowedTranscriptRoot ?? ''),
             enabled: typeof input.enabled === 'boolean' ? input.enabled : true,
           });
+        } else if (action === 'enable') {
+          antigravity.enableBinding(String(input.bindingId ?? ''));
         } else if (action === 'disable') {
           antigravity.disableBinding(String(input.bindingId ?? ''));
+        } else if (action === 'unbind') {
+          antigravity.removeBinding(String(input.bindingId ?? ''));
         } else if (action === 'authorize_thread') {
           antigravity.authorizeThread(String(input.bindingId ?? ''), String(input.conversationId ?? ''));
         } else if (action === 'revoke_thread') {

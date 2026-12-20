@@ -754,6 +754,8 @@ export function SourcesSettingsDialog({
   const [agAccountScope, setAgAccountScope] = useState('default');
   const [agCwd, setAgCwd] = useState(project?.members[0]?.cwd ?? hosts[0]?.nativeCwd ?? '');
   const [agTranscriptRoot, setAgTranscriptRoot] = useState('');
+  const [agThreadBindingId, setAgThreadBindingId] = useState('');
+  const [agThreadId, setAgThreadId] = useState('');
 
   useEffect(() => {
     if (tab !== 'orca') return;
@@ -984,7 +986,7 @@ export function SourcesSettingsDialog({
                 <input className="input mono" value={agCwd} onChange={(e) => setAgCwd(e.target.value)} />
               </label>
               <label className="field">允许的 Transcript 根目录
-                <input className="input mono" placeholder="/path/to/.antigravity/transcripts" value={agTranscriptRoot} onChange={(e) => setAgTranscriptRoot(e.target.value)} />
+                <input className="input mono" placeholder="/Users/<you>/.gemini/antigravity/brain" value={agTranscriptRoot} onChange={(e) => setAgTranscriptRoot(e.target.value)} />
               </label>
             </div>
             <button
@@ -1008,8 +1010,49 @@ export function SourcesSettingsDialog({
             </button>
           </div>
 
+          {antigravityBindings.some((b) => b.enabled) && (() => {
+            const enabledBindings = antigravityBindings.filter((b) => b.enabled);
+            const selectedBindingId = enabledBindings.some((b) => b.bindingId === agThreadBindingId)
+              ? agThreadBindingId
+              : enabledBindings[0].bindingId;
+            return (
+              <div className="card" style={{ padding: 12 }}>
+                <div className="title-sm" style={{ marginBottom: 8 }}>按会话 ID 授权只读（已有 Desktop 会话无需等待 Hook）</div>
+                <div className="grid-2">
+                  <label className="field">所属项目绑定
+                    <select className="select mono" value={selectedBindingId} onChange={(e) => setAgThreadBindingId(e.target.value)}>
+                      {enabledBindings.map((b) => (
+                        <option key={b.bindingId} value={b.bindingId}>{b.hostId} · {b.workspaceCwd}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field">Desktop 会话 ID
+                    <input className="input mono" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" value={agThreadId} onChange={(e) => setAgThreadId(e.target.value)} />
+                  </label>
+                </div>
+                <button
+                  className="btn primary"
+                  type="button"
+                  disabled={busy || !agThreadId.trim()}
+                  onClick={async () => {
+                    const tid = agThreadId.trim();
+                    if (!tid) return;
+                    await editAg(
+                      { action: 'authorize_thread', bindingId: selectedBindingId, conversationId: tid },
+                      '已授权只读读取该 Antigravity Desktop 会话',
+                    );
+                    setAgThreadId('');
+                  }}
+                >
+                  <ShieldCheck size={14} />
+                  授权此会话
+                </button>
+              </div>
+            );
+          })()}
+
           <div className="card" style={{ padding: 12 }}>
-            <div className="title-sm" style={{ marginBottom: 8 }}>已接收事件的线程 ({antigravityThreads.length})</div>
+            <div className="title-sm" style={{ marginBottom: 8 }}>已接收或已授权的线程 ({antigravityThreads.length})</div>
             {!antigravityThreads.length ? (
               <p className="muted">尚未收到 Antigravity Hook 事件。</p>
             ) : (

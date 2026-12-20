@@ -106,13 +106,16 @@ function extractMessageFromJsonLine(parsed: unknown): {
   createdAt?: string;
 } | null {
   if (!isPlainObject(parsed)) return null;
-  const rawRole = parsed.role ?? (isPlainObject(parsed.message) ? parsed.message.role : undefined) ?? parsed.type;
+  const rawType = typeof parsed.type === 'string' ? parsed.type : undefined;
+  if (rawType === 'GENERIC' && parsed.role === undefined) return null;
+
+  const rawRole = parsed.role ?? (isPlainObject(parsed.message) ? parsed.message.role : undefined) ?? rawType;
   const role: ObservedMessage['role'] =
-    rawRole === 'user' || rawRole === 'human'
+    rawRole === 'user' || rawRole === 'human' || rawRole === 'USER_INPUT'
       ? 'user'
       : rawRole === 'system'
         ? 'system'
-        : rawRole === 'assistant' || rawRole === 'model' || rawRole === 'agent'
+        : rawRole === 'assistant' || rawRole === 'model' || rawRole === 'agent' || rawRole === 'PLANNER_RESPONSE'
           ? 'assistant'
           : 'assistant';
 
@@ -132,11 +135,32 @@ function extractMessageFromJsonLine(parsed: unknown): {
   }
   if (!text) return null;
 
-  const messageId = asNonEmptyString(parsed.messageId ?? parsed.id, 200);
+  const stepFallback =
+    typeof parsed.step_index === 'number' && Number.isInteger(parsed.step_index)
+      ? `step_${parsed.step_index}`
+      : undefined;
+  const messageId = asNonEmptyString(parsed.messageId ?? parsed.id ?? stepFallback, 200);
   const revision = typeof parsed.revision === 'number' && Number.isInteger(parsed.revision) ? parsed.revision : undefined;
-  const createdAt = asNonEmptyString(parsed.createdAt ?? parsed.timestamp, 80);
+  const createdAt = asNonEmptyString(parsed.createdAt ?? parsed.created_at ?? parsed.timestamp, 80);
 
   return { role, text, messageId, revision, createdAt };
+}
+
+export interface AntigravityAssistantThreadContext {
+  conversationId: string;
+  hostId?: string;
+  bindingId?: string;
+  surface?: AntigravitySurface;
+  authorized: boolean;
+  messageCount?: number;
+  truncated?: boolean;
+  messages?: Array<{ role: ObservedMessage['role']; text: string; createdAt?: string }>;
+  hint?: string;
+}
+
+export interface AntigravityAssistantContext {
+  authorizedDesktopThreads: Array<{ conversationId: string; hostId: string; workspaceCwd: string }>;
+  threads: AntigravityAssistantThreadContext[];
 }
 
 export interface RegisterAntigravityBindingInput {
@@ -259,31 +283,78 @@ export class AntigravityAdapter {
     return updated;
   }
 
+  enableBinding(bindingId: string): AntigravityBinding {
+    const binding = this.getBinding(bindingId);
+    if (!binding) throw new Error('未找到指定的 Antigravity 项目绑定。');
+    const timestamp = this.now();
+    const updated: AntigravityBinding = {
+      ...binding,
+      enabled: true,
+      bindingVersion: binding.bindingVersion + 1,
+      updatedAt: timestamp,
+    };
+    this.store.upsertExternalBinding(updated.bindingId, 'antigravity', updated.hostId, updated, timestamp);
+    return updated;
+  }
+
+  removeBinding(bindingId: string): void {
+    for (const [key, record] of this.threads.entries()) {
+      if (record.state.bindingId === bindingId) {
+        this.threads.delete(key);
+      }
+    }
+    this.store.deleteExternalBinding(bindingId);
+  }
+
   authorizeThread(bindingId: string, conversationId: string): AntigravityBinding {
     const binding = this.getBinding(bindingId);
     if (!binding) throw new Error('未找到指定的 Antigravity 项目绑定。');
     if (!binding.enabled) throw new Error('Antigravity 项目绑定已禁用，请先启用项目绑定。');
     if (!THREAD_ID_RE.test(conversationId)) throw new Error('Antigravity 会话 ID 无效。');
 
-    if (binding.authorizedThreadIds.includes(conversationId)) {
-      return binding;
-    }
     const timestamp = this.now();
-    const updated: AntigravityBinding = {
-      ...binding,
-      authorizedThreadIds: [...binding.authorizedThreadIds, conversationId],
-      bindingVersion: binding.bindingVersion + 1,
-      updatedAt: timestamp,
-    };
-    this.store.upsertExternalBinding(updated.bindingId, 'antigravity', updated.hostId, updated, timestamp);
+    const alreadyAuthorized = binding.authorizedThreadIds.includes(conversationId);
+    const updated: AntigravityBinding = alreadyAuthorized
+      ? binding
+      : {
+          ...binding,
+          authorizedThreadIds: [...binding.authorizedThreadIds, conversationId],
+          bindingVersion: binding.bindingVersion + 1,
+          updatedAt: timestamp,
+        };
+    if (!alreadyAuthorized) {
+      this.store.upsertExternalBinding(updated.bindingId, 'antigravity', updated.hostId, updated, timestamp);
+    }
 
+    let matched = false;
     for (const record of this.threads.values()) {
       if (record.state.bindingId === bindingId && record.state.conversationId === conversationId && !record.state.isImportCopy) {
+        matched = true;
         record.state = {
           ...record.state,
           authorizedRead: true,
         };
       }
+    }
+    if (!matched) {
+      const surface: AntigravitySurface = 'antigravity_desktop';
+      const key = this.threadKey(bindingId, surface, conversationId);
+      this.threads.set(key, {
+        state: {
+          bindingId: updated.bindingId,
+          hostId: updated.hostId,
+          accountScope: updated.accountScope,
+          surface,
+          conversationId,
+          workspaceCwd: updated.workspaceCwd,
+          title: `Antigravity Desktop (${conversationId.slice(0, 12)})`,
+          authorizedRead: true,
+          observationMode: 'index_only',
+          granularity: 'metadata_only',
+          writeDisabledReason: WRITE_DISABLED_REASON,
+          locate: this.buildLocateResult(updated, conversationId, surface),
+        },
+      });
     }
     return updated;
   }
@@ -462,7 +533,19 @@ export class AntigravityAdapter {
       this.threads.set(key, record);
     }
 
-    const rawPath = opts?.transcriptPath ?? record.transcriptPath;
+    let rawPath = opts?.transcriptPath ?? record.transcriptPath;
+    if (!rawPath) {
+      const candidates = [
+        path.join(binding.allowedTranscriptRoot, conversationId, '.system_generated', 'logs', 'transcript.jsonl'),
+        path.join(binding.allowedTranscriptRoot, `${conversationId}.jsonl`),
+      ];
+      for (const cand of candidates) {
+        if (fs.lstatSync(cand, { throwIfNoEntry: false })) {
+          rawPath = cand;
+          break;
+        }
+      }
+    }
     if (!rawPath) {
       return {
         thread: { ...record.state, authorizedRead: true },
@@ -634,12 +717,147 @@ export class AntigravityAdapter {
   }
 
   listThreads(bindingId?: string): AntigravityThreadState[] {
+    // Hydrate authorized thread IDs from persisted enabled bindings so they stay visible across restarts.
+    for (const binding of this.listBindings()) {
+      if (!binding.enabled) continue;
+      if (bindingId && binding.bindingId !== bindingId) continue;
+      for (const conversationId of binding.authorizedThreadIds) {
+        const hasAny = this.findPrimarySurface(binding.bindingId, conversationId);
+        if (hasAny) continue;
+        const surface: AntigravitySurface = 'antigravity_desktop';
+        const key = this.threadKey(binding.bindingId, surface, conversationId);
+        this.threads.set(key, {
+          state: {
+            bindingId: binding.bindingId,
+            hostId: binding.hostId,
+            accountScope: binding.accountScope,
+            surface,
+            conversationId,
+            workspaceCwd: binding.workspaceCwd,
+            title: `Antigravity Desktop (${conversationId.slice(0, 12)})`,
+            authorizedRead: true,
+            observationMode: 'index_only',
+            granularity: 'metadata_only',
+            writeDisabledReason: WRITE_DISABLED_REASON,
+            locate: this.buildLocateResult(binding, conversationId, surface),
+          },
+        });
+      }
+    }
+
     const result: AntigravityThreadState[] = [];
     for (const record of this.threads.values()) {
       if (bindingId && record.state.bindingId !== bindingId) continue;
       result.push({ ...record.state });
     }
     return result;
+  }
+
+  /**
+   * Builds bounded read-only Desktop transcript context for the Assistant planner.
+   * Never reads disk for unauthorized conversation IDs.
+   */
+  readAuthorizedContextForAssistant(goal: string, history: string[] = []): AntigravityAssistantContext {
+    const enabledBindings = this.listBindings().filter((b) => b.enabled);
+    const authorizedDesktopThreads: AntigravityAssistantContext['authorizedDesktopThreads'] = [];
+    for (const binding of enabledBindings) {
+      for (const conversationId of binding.authorizedThreadIds) {
+        if (authorizedDesktopThreads.length >= 16) break;
+        authorizedDesktopThreads.push({
+          conversationId,
+          hostId: binding.hostId,
+          workspaceCwd: binding.workspaceCwd,
+        });
+      }
+    }
+
+    const uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+    const targetIds: string[] = [];
+    const seen = new Set<string>();
+    const addId = (raw: string) => {
+      const id = raw.toLowerCase();
+      if (seen.has(id) || targetIds.length >= 3) return;
+      seen.add(id);
+      targetIds.push(id);
+    };
+
+    for (const match of goal.matchAll(uuidRe)) addId(match[0]);
+    for (const entry of history.slice(-4).reverse()) {
+      for (const match of entry.matchAll(uuidRe)) addId(match[0]);
+    }
+
+    if (
+      targetIds.length === 0 &&
+      authorizedDesktopThreads.length === 1 &&
+      /(antigravity|桌面会话)/i.test(goal)
+    ) {
+      addId(authorizedDesktopThreads[0].conversationId);
+    }
+
+    const threads: AntigravityAssistantThreadContext[] = [];
+    for (const id of targetIds) {
+      const matchBinding = enabledBindings.find((b) =>
+        b.authorizedThreadIds.some((tid) => tid.toLowerCase() === id),
+      );
+      if (!matchBinding) {
+        threads.push({
+          conversationId: id,
+          authorized: false,
+          hint: '该 Antigravity Desktop 会话尚未授权只读读取，请在「外部来源与功能开关 → Antigravity 授权」中启用绑定并授权该会话 ID。',
+        });
+        continue;
+      }
+      const exactId = matchBinding.authorizedThreadIds.find((tid) => tid.toLowerCase() === id) ?? id;
+      try {
+        const slice = this.readThread(matchBinding.bindingId, exactId);
+        let clipped = slice.messages.length > 24;
+        let budget = 20_000;
+        const picked: Array<{ role: ObservedMessage['role']; text: string; createdAt?: string }> = [];
+        for (const msg of slice.messages.slice(-24).reverse()) {
+          if (budget <= 0) {
+            clipped = true;
+            break;
+          }
+          let text = msg.text;
+          if (text.length > 2_500) {
+            text = `${text.slice(0, 2_500)}…`;
+            clipped = true;
+          }
+          if (text.length > budget) {
+            text = `${text.slice(0, budget)}…`;
+            clipped = true;
+          }
+          budget -= text.length;
+          picked.push({
+            role: msg.role,
+            text,
+            ...(msg.createdAt ? { createdAt: msg.createdAt } : {}),
+          });
+        }
+        picked.reverse();
+        threads.push({
+          conversationId: exactId,
+          hostId: matchBinding.hostId,
+          bindingId: matchBinding.bindingId,
+          surface: slice.thread.surface,
+          authorized: true,
+          messageCount: slice.messages.length,
+          truncated: slice.truncated || clipped,
+          messages: picked,
+          ...(slice.gapReason ? { hint: slice.gapReason } : {}),
+        });
+      } catch (err) {
+        threads.push({
+          conversationId: exactId,
+          hostId: matchBinding.hostId,
+          bindingId: matchBinding.bindingId,
+          authorized: true,
+          hint: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return { authorizedDesktopThreads, threads };
   }
 
   private findPrimarySurface(bindingId: string, conversationId: string): AntigravitySurface | undefined {

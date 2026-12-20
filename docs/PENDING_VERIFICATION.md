@@ -10,7 +10,7 @@
 
 - **已完成实现与模拟验收（`SIM_PASS`）**：
   - 全库完成 `A1–A2`、`B1–B5`、`C1–C2`、`D1–D2`、`E1–E3` 功能开发与界面集成，零新增第三方依赖（`package-lock.json` 与原基线一致，无原生 `node-gyp` 依赖）。
-  - **macOS 隔离验证**（Node `v24.24.0`）：`npm run build` 0 错误；`npm test` **77/77 通过**（含新增 `antigravityCli.test.ts` 6 项）；`npm run test:sim` 连续两次 **20/20 通过**（覆盖 `S01–S16`、`T1–T9`、`R1–R5`）；`npm run pack:spoke` 成功；从交付包全新空目录重建并复测通过。
+  - **macOS 隔离验证**（Node `v24.24.0`）：`npm run build` 0 错误；`npm test` **78/78 通过**（含 `antigravityCli.test.ts` 7 项，新增真实 Desktop `transcript.jsonl` 解析、重启授权恢复与助理只读上下文门禁）；`npm run test:sim` **20/20 通过**（覆盖 `S01–S16`、`T1–T9`、`R1–R5`）；`npm run pack:spoke` 成功。
   - **Windows 10 原生验证**（Node `v24.15.0`、Git `2.54.0.windows.1`）：`npm ci`、`npm run build`、**`npm test` 77/77 原生通过**（已修复 `jobs.test.ts` 第 1 用例与 `antigravityCli.test.ts` 第 5 项的 Windows `t.after` FIFO 清理顺序）、**`npm run test:sim` 20/20 原生通过**、`npm run pack:spoke` 通过；实机 `nvidia-smi` `probeGpu()` 识别 GPU 并正确返回 `gpu_ready` / 覆写 `gpu_busy`。
   - **已完成的受控实机/外设检查**：
     - Mac 真实 Antigravity CLI **`agy 1.6.1`**（已卸载临时安装的 `@google/gemini-cli`）：验证 `AntigravityCliAdapter.detect()`（共享本地 Antigravity 登录态，`available: true`；空 `HOME` 隔离返回 `available: false`）、`discoverAntigravityModels()`（返回 23 个模型）、`agy acp` `initialize`（52–68ms）/`session/list`（首次云端 OAuth/配额/实验 RPC 耗时约 4–11s，网络波动偶发超 30s）/`session/new`，以及只读后台 `stream-json` 回合（`--sandbox --disable-slash-commands --no-server`，`permission_mode: request-review`，返回 `OK`、含 `conversation_id` 与 token 用量、零 stderr 告警）；同时确保 `antigravity_cli` 与 `antigravity_desktop` 严格隔离，拦截 `-32002`。

@@ -10,6 +10,8 @@ import {
 } from '../src/adapters/antigravityCli.js';
 import { locateNativeSession, NativeAgent } from '../src/adapters/nativeAgent.js';
 import { probeLocalCapabilities } from '../src/runtime/capabilities.js';
+import { AntigravityAdapter } from '../src/runtime/antigravity/adapter.js';
+import { SqliteStore } from '../src/store/sqliteStore.js';
 
 function writeFakeAgy(dir: string, scriptBody: string): string {
   const file = path.join(dir, process.platform === 'win32' ? 'fake-agy.cmd' : 'fake-agy.mjs');
@@ -455,4 +457,86 @@ test('probeLocalCapabilities separates antigravity_cli harness states from antig
   assert.equal(cli.canContinueSameThread, true);
   assert.equal(cli.canReleaseHandoff, true);
   assert.equal(cli.canLocateExact, true);
+});
+
+test('AntigravityAdapter reads real Desktop transcript.jsonl schema, hydrates across restart, and gates Assistant context', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-ag-desktop-'));
+  const ws = path.join(dir, 'workspace');
+  const brain = path.join(dir, 'brain');
+  const convId = '11111111-2222-3333-4444-555555555555';
+  const unauthId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const logDir = path.join(brain, convId, '.system_generated', 'logs');
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(logDir, { recursive: true });
+  const transcriptFile = path.join(logDir, 'transcript.jsonl');
+  fs.writeFileSync(
+    transcriptFile,
+    [
+      JSON.stringify({ type: 'USER_INPUT', step_index: 0, created_at: '2026-12-20T01:00:00Z', content: 'Summarize status' }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 1, created_at: '2026-12-20T01:00:01Z', thinking: 'internal', tool_calls: [{ name: 'run' }] }),
+      JSON.stringify({ type: 'GENERIC', step_index: 2, created_at: '2026-12-20T01:00:02Z', content: 'noisy raw tool output' }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 3, created_at: '2026-12-20T01:00:03Z', content: 'All checks passed.' }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  const dbPath = path.join(dir, 'store.db');
+  const store = new SqliteStore(dbPath);
+  t.after(() => {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  const adapter = new AntigravityAdapter(store, 'host-mac');
+  const binding = adapter.registerBinding({
+    hostId: 'host-mac',
+    workspaceCwd: ws,
+    allowedTranscriptRoot: brain,
+    enabled: true,
+  });
+
+  adapter.authorizeThread(binding.bindingId, convId);
+
+  // Post-restart hydration: fresh adapter instance over the same SqliteStore must still list authorized thread.
+  const restarted = new AntigravityAdapter(store, 'host-mac');
+  const hydrated = restarted.listThreads();
+  assert.equal(hydrated.length, 1);
+  assert.equal(hydrated[0].conversationId, convId);
+  assert.equal(hydrated[0].surface, 'antigravity_desktop');
+  assert.equal(hydrated[0].authorizedRead, true);
+
+  // Deterministic transcript path lookup + real Desktop schema parsing (GENERIC skipped, empty PLANNER_RESPONSE skipped).
+  const slice = restarted.readThread(binding.bindingId, convId);
+  assert.equal(slice.messages.length, 2);
+  assert.equal(slice.messages[0].role, 'user');
+  assert.equal(slice.messages[0].text, 'Summarize status');
+  assert.equal(slice.messages[0].messageId, 'step_0');
+  assert.equal(slice.messages[0].createdAt, '2026-12-20T01:00:00Z');
+  assert.equal(slice.messages[1].role, 'assistant');
+  assert.equal(slice.messages[1].text, 'All checks passed.');
+  assert.equal(slice.messages[1].messageId, 'step_3');
+
+  // Assistant context: authorized ID returns messages; unauthorized ID returns authorized=false with no messages.
+  const ctx = restarted.readAuthorizedContextForAssistant(`Check ${convId} and ${unauthId}`, []);
+  assert.equal(ctx.authorizedDesktopThreads.length, 1);
+  const authEntry = ctx.threads.find((th) => th.conversationId === convId)!;
+  const unauthEntry = ctx.threads.find((th) => th.conversationId === unauthId)!;
+  assert.equal(authEntry.authorized, true);
+  assert.equal(authEntry.messages?.length, 2);
+  assert.equal(unauthEntry.authorized, false);
+  assert.equal(unauthEntry.messages, undefined);
+
+  // Single authorized thread implicit fallback when user mentions Antigravity without UUID.
+  const implicit = restarted.readAuthorizedContextForAssistant('Summarize my Antigravity desktop session', []);
+  assert.equal(implicit.threads.length, 1);
+  assert.equal(implicit.threads[0].conversationId, convId);
+  assert.equal(implicit.threads[0].authorized, true);
+
+  // disableBinding / enableBinding / removeBinding lifecycle.
+  assert.equal(restarted.disableBinding(binding.bindingId).enabled, false);
+  assert.equal(restarted.readAuthorizedContextForAssistant(`Check ${convId}`, []).threads[0].authorized, false);
+  assert.equal(restarted.enableBinding(binding.bindingId).enabled, true);
+  assert.equal(restarted.readAuthorizedContextForAssistant(`Check ${convId}`, []).threads[0].authorized, true);
+  restarted.removeBinding(binding.bindingId);
+  assert.equal(restarted.listBindings().length, 0);
 });

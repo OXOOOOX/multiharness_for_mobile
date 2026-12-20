@@ -6,6 +6,7 @@ import type {
 import type { ApprovalGate } from './approvalGate.js';
 import type { SqliteStore } from '../store/sqliteStore.js';
 import { checkAssistant, isProjectPath, planAssistant } from './assistant.js';
+import type { AntigravityAssistantContext } from './antigravity/adapter.js';
 
 interface CoordinatorDeps {
   hubHostId: string;
@@ -15,6 +16,7 @@ interface CoordinatorDeps {
   publish: (job: AssistantJob) => void;
   dispatch: (job: AssistantJob, queryOnly: boolean) => Promise<JobExecution | undefined>;
   plan?: typeof planAssistant;
+  resolveAntigravityContext?: (goal: string, history: string[]) => AntigravityAssistantContext;
 }
 
 const executing = new Set<JobStatus>(['dispatching', 'running', 'reconnecting']);
@@ -137,9 +139,11 @@ export class JobCoordinator {
 
   private async prepare(job: AssistantJob, hosts: HostInfo[], history: string[]): Promise<void> {
     const signal = this.shutdown.signal;
+    const antigravityContext = this.deps.resolveAntigravityContext?.(job.goal, history);
     const proposal = await (this.deps.plan ?? planAssistant)({
       goal: job.goal, assistant: job.assistant, mode: job.mode, hosts, history, signal,
       model: job.model, thinking: job.thinking,
+      ...(antigravityContext ? { antigravityContext } : {}),
     });
     signal.throwIfAborted();
     if (proposal.kind === 'reply') {
