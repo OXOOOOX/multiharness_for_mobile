@@ -24,6 +24,40 @@ function key(...values: unknown[]) {
   return createHash('sha256').update(JSON.stringify(values)).digest('hex');
 }
 
+export function deduplicateRestartedReport(text: string): string {
+  const normalized = text.replace(/\r\n/g, '\n').trim();
+  if (!normalized) return normalized;
+  const headingRe = /^#{1,3}\s+\S[^\n]{2,80}$/gm;
+  const matches = new Map<string, number[]>();
+  let match: RegExpExecArray | null;
+  while ((match = headingRe.exec(normalized)) !== null) {
+    const label = match[0].trim();
+    const list = matches.get(label) ?? [];
+    list.push(match.index);
+    matches.set(label, list);
+  }
+  const headingOrder = Array.from(matches.entries()).sort((a, b) => a[1][0] - b[1][0]);
+  for (const [, positions] of headingOrder) {
+    if (positions.length < 2) continue;
+    const idx1 = positions[0];
+    const idx2 = positions[positions.length - 1];
+    if (idx2 - idx1 < 150) continue;
+    const firstSlice = normalized.slice(idx1, idx2).trimEnd();
+    const secondSlice = normalized.slice(idx2).trimStart();
+    const lastLine = firstSlice.split('\n').filter((l) => l.trim().length > 0).at(-1)?.trim() ?? '';
+    const looksTruncated =
+      /^\|.*[^|]$/.test(lastLine) || !/[。！？.!?\])】》"'`|-]$/.test(lastLine);
+    const firstHeadings = Array.from(firstSlice.matchAll(headingRe), (m) => m[0].trim());
+    const secondHeadings = new Set(Array.from(secondSlice.matchAll(headingRe), (m) => m[0].trim()));
+    const repeatedAdditional = firstHeadings.filter((h, i) => i > 0 && secondHeadings.has(h)).length;
+    if (looksTruncated || (repeatedAdditional >= 1 && secondSlice.length >= firstSlice.length * 0.6)) {
+      const preamble = normalized.slice(0, idx1).trim();
+      return preamble ? `${preamble}\n\n${secondSlice}` : secondSlice;
+    }
+  }
+  return normalized;
+}
+
 export function resolveSessionDirectory(dir?: string, root?: string): string {
   if (typeof dir !== 'string' || !path.isAbsolute(dir) || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
     throw new Error('请选择目标电脑上真实存在的绝对项目目录。');
@@ -526,8 +560,9 @@ export class NativeSessions {
       await done;
       const final = this.store.getSession(session.sessionId)!;
       if (final.status !== 'completed') throw new Error(final.lastMessagePreview || '原生任务未完成。');
-      const output = this.open.get(session.sessionId)?.snapshot().messages
+      const rawOutput = this.open.get(session.sessionId)?.snapshot().messages
         ?.filter(m => m.role === 'assistant').map(m => m.text).join('\n').trim();
+      const output = rawOutput ? deduplicateRestartedReport(rawOutput) : rawOutput;
       const fatal = output ? detectFatalAgentOutputError(output) : null;
       if (fatal) throw new Error(fatal);
       return { sessionId: session.sessionId, output: output || '原生会话已完成，请在会话中检查结果。' };

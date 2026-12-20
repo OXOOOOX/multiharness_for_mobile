@@ -211,6 +211,7 @@ export function HostDetail({
             </>
           )}
           {host.addresses.length > 0 && <><dt>网络地址</dt><dd>{host.addresses.join('、')}</dd></>}
+          <dt>出网代理</dt><dd>{host.proxySummary || '直连'}</dd>
           {hardware && <>
             <dt>处理器</dt><dd>{hardware.cpu} · {hardware.cores} 核</dd>
             <dt>内存</dt><dd>{(hardware.memoryBytes / 1024 ** 3).toFixed(1)} GiB</dd>

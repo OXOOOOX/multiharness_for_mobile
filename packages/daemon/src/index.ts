@@ -34,7 +34,14 @@ import type {
 import { directoryKey } from '@multiharness/protocol';
 import { AdapterRegistry } from './adapters/registry.js';
 import { supportsNative } from './adapters/nativeAgent.js';
-import { parseDaemonConfig, type DaemonConfig, type FeatureFlags, type ParseConfigOverrides } from './config.js';
+import {
+  bootstrapProxyEnvironment,
+  describeProxyEnv,
+  parseDaemonConfig,
+  type DaemonConfig,
+  type FeatureFlags,
+  type ParseConfigOverrides,
+} from './config.js';
 import { AntigravityAdapter } from './runtime/antigravity/adapter.js';
 import { ApprovalGate } from './runtime/approvalGate.js';
 import { runReadOnlyAgent } from './runtime/assistant.js';
@@ -258,6 +265,7 @@ export async function createDaemon(
       online: true,
       addresses: config.lanAddresses,
       nativeCwd: config.nativeCwd,
+      proxySummary: config.proxySummary ?? describeProxyEnv(process.env),
       harnesses: detectedHarnesses.map(h => ({ ...h, acp: !config.noAuth && supportsNative(h) })),
       jobs: ['train-smoke', 'dual-lr-mlp'],
       hardware,
@@ -1446,7 +1454,13 @@ export async function createDaemon(
 }
 
 async function main(): Promise<void> {
-  const daemon = await createDaemon();
+  const preflight = parseDaemonConfig();
+  const proxySummary = await bootstrapProxyEnvironment({
+    hubUrl: preflight.hubUrl,
+    fallbackHub: preflight.fallbackHub,
+    explicitProxy: preflight.proxy,
+  });
+  const daemon = await createDaemon({ proxySummary });
   const { config, port } = daemon;
   const snap = await daemon.getSnapshot();
   const localHost = snap.hosts.find((h) => h.hostId === config.hostId);
@@ -1457,6 +1471,7 @@ async function main(): Promise<void> {
   console.log(`  Host ID   : ${config.hostId} (${config.hostName})`);
   console.log(`  Mode      : ${config.mode.toUpperCase()}`);
   console.log(`  Data Dir  : ${path.resolve(config.dataDir)}`);
+  console.log(`  出网代理  : ${localHost?.proxySummary ?? proxySummary}`);
 
   if (config.desktop) {
     console.log(`  控制台    : http://localhost:${port}`);

@@ -5,8 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { HostInfo } from '@multiharness/protocol';
+import {
+  bootstrapProxyEnvironment,
+  mergeNoProxy,
+  parseMacScutilProxy,
+  parseWindowsRegProxy,
+  sanitizeProxySummary,
+} from '../src/config.js';
 import { acquireDataDirLock } from '../src/index.js';
 import { detectFatalAgentOutputError } from '../src/runtime/jobRunner.js';
+import { deduplicateRestartedReport } from '../src/runtime/nativeSessions.js';
 import { SqliteStore } from '../src/store/sqliteStore.js';
 
 function makeSpoke(overrides: Partial<HostInfo>): HostInfo {
@@ -207,4 +215,90 @@ test('acquireDataDirLock reclaims stale PID lock, blocks live PID, and cleans up
     if (child && child.exitCode === null) child.kill('SIGKILL');
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('deduplicateRestartedReport removes truncated first report while keeping preamble and final report', () => {
+  const truncated = [
+    '已完成核对，下面开始输出汇总。',
+    '',
+    '## 一、核心结论',
+    '',
+    '这是一段在重连之前输出的部分报告内容，包括表格和若干说明文字。'.repeat(6),
+    '',
+    '| 讲座 | 2023-11-04 | 场馆',
+    '',
+    '## 一、核心结论',
+    '',
+    '这是重连后重新输出的完整报告结论。',
+    '',
+    '## 二、详细清单',
+    '',
+    '全部内容已完整结束。',
+  ].join('\n');
+
+  const cleaned = deduplicateRestartedReport(truncated);
+  assert.match(cleaned, /^已完成核对，下面开始输出汇总。/);
+  assert.equal((cleaned.match(/## 一、核心结论/g) ?? []).length, 1);
+  assert.match(cleaned, /全部内容已完整结束。$/);
+  assert.doesNotMatch(cleaned, /场馆/);
+
+  const normal = '## 一、核心结论\n\n一切正常。\n\n## 二、说明\n\n无重复。';
+  assert.equal(deduplicateRestartedReport(normal), normal);
+});
+
+test('proxy parsers, sanitizer, mergeNoProxy, and bootstrapProxyEnvironment work cross-platform', async () => {
+  const macOut = [
+    '<dictionary> {',
+    '  HTTPEnable : 1',
+    '  HTTPPort : 8080',
+    '  HTTPProxy : 127.0.0.1',
+    '  HTTPSEnable : 1',
+    '  HTTPSPort : 7897',
+    '  HTTPSProxy : 127.0.0.1',
+    '}',
+  ].join('\n');
+  assert.equal(parseMacScutilProxy(macOut), 'http://127.0.0.1:7897');
+  assert.equal(parseMacScutilProxy('  HTTPSEnable : 0\n  HTTPEnable : 0'), null);
+
+  const winSingle = [
+    'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+    '    ProxyEnable    REG_DWORD    0x1',
+    '    ProxyServer    REG_SZ    127.0.0.1:7897',
+  ].join('\r\n');
+  assert.deepEqual(parseWindowsRegProxy(winSingle), {
+    enabled: true,
+    server: 'http://127.0.0.1:7897',
+  });
+
+  const winMulti = [
+    '    ProxyEnable    REG_DWORD    0x0',
+    '    ProxyServer    REG_SZ    http=127.0.0.1:1080;https=127.0.0.1:7897',
+  ].join('\r\n');
+  assert.deepEqual(parseWindowsRegProxy(winMulti), {
+    enabled: false,
+    server: 'http://127.0.0.1:7897',
+  });
+
+  assert.equal(
+    sanitizeProxySummary('http://alice:secret@127.0.0.1:7897', 'system'),
+    '127.0.0.1:7897 (系统代理)',
+  );
+  assert.equal(
+    mergeNoProxy('localhost, 10.0.0.5', ['10.0.0.5', '10.0.0.8']),
+    'localhost,10.0.0.5,127.0.0.1,::1,.local,10.0.0.8',
+  );
+
+  const env: NodeJS.ProcessEnv = { NO_PROXY: 'corp.internal' };
+  const summary = await bootstrapProxyEnvironment({
+    env,
+    hubUrl: 'ws://10.0.0.43:4310/ws/daemon',
+    fallbackHub: 'ws://127.0.0.1:14310/ws/daemon',
+    probeSystemProxy: async () => 'http://user:pass@127.0.0.1:7897',
+  });
+  assert.equal(summary, '127.0.0.1:7897 (系统代理)');
+  assert.equal(env.HTTPS_PROXY, 'http://user:pass@127.0.0.1:7897');
+  assert.equal(env.HTTP_PROXY, 'http://user:pass@127.0.0.1:7897');
+  assert.match(env.NO_PROXY ?? '', /\b10\.0\.0\.43\b/);
+  assert.match(env.NO_PROXY ?? '', /\b127\.0\.0\.1\b/);
+  assert.match(env.NO_PROXY ?? '', /\bcorp\.internal\b/);
 });

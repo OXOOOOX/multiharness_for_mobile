@@ -977,10 +977,40 @@ export function AssistantView({
   });
   const activeProjectMounted = useRef(false);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [attachCompact, setAttachCompact] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth <= 540,
+  );
   const attachMenuRef = useRef<HTMLDivElement>(null);
   const [rememberedJobId, setRememberedJobId] = useState<string | null>(null);
   const [customPathOpen, setCustomPathOpen] = useState(Boolean(orcaDraft?.cwd || seed?.cwd || latest?.cwd));
   const projectGroupId = attachedProjectIds.length === 1 ? attachedProjectIds[0] : '';
+
+  useEffect(() => {
+    const el = attachMenuRef.current;
+    const evaluate = (width: number) => {
+      const compact =
+        window.innerWidth <= 540 ||
+        width < 440 ||
+        (attachedProjectIds.length >= 3 && width < 600);
+      setAttachCompact(compact);
+    };
+    if (!el) {
+      evaluate(window.innerWidth);
+      return;
+    }
+    evaluate(el.getBoundingClientRect().width || window.innerWidth);
+    if (typeof ResizeObserver === 'undefined') {
+      const onResize = () => evaluate(el.getBoundingClientRect().width || window.innerWidth);
+      window.addEventListener('resize', onResize);
+      return () => window.removeEventListener('resize', onResize);
+    }
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? el.getBoundingClientRect().width;
+      evaluate(width);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [attachedProjectIds.length, groups.length, mode]);
 
   useEffect(() => {
     if (!activeProjectMounted.current) {
@@ -1968,10 +1998,14 @@ export function AssistantView({
                   disabled={submitting}
                   placeholder={busy ? '等待当前任务完成…' : '输入任务或继续提问…'}
                 />
-                {(groups.length > 0 || mode === 'native' || attachedProjectIds.length > 0) && (
-                  <div className="composer-attach-bar" ref={attachMenuRef}>
+                {(groups.length > 0 || mode === 'native' || attachedProjectIds.length > 0) && (() => {
+                  const attachedNames = attachedProjectIds
+                    .map((gid) => groups.find((x) => x.id === gid)?.name)
+                    .filter(Boolean);
+                  return (
+                  <div className={'composer-attach-bar' + (attachCompact ? ' is-compact' : '')} ref={attachMenuRef}>
                     <div className="attach-chips-row">
-                      {attachedProjectIds.map((gid) => {
+                      {!attachCompact && attachedProjectIds.map((gid) => {
                         const g = groups.find((x) => x.id === gid);
                         if (!g) return null;
                         const gAccess = g.accessMode ?? 'approval_required';
@@ -2007,22 +2041,56 @@ export function AssistantView({
                           </span>
                         );
                       })}
-                      <button
-                        type="button"
-                        className={'attach-trigger' + (attachMenuOpen ? ' is-open' : '')}
-                        aria-haspopup="dialog"
-                        aria-expanded={attachMenuOpen}
-                        aria-label="引入项目"
-                        disabled={submitting}
-                        onClick={() => {
-                          setModelMenuOpen(false);
-                          setModeMenuOpen(false);
-                          setAttachMenuOpen((v) => !v);
-                        }}
-                      >
-                        <Plus size={13} aria-hidden="true" />
-                        <span>引入项目</span>
-                      </button>
+                      {attachCompact ? (
+                        <button
+                          type="button"
+                          className={
+                            'attach-trigger attach-trigger-compact' +
+                            (attachMenuOpen ? ' is-open' : '') +
+                            (attachedProjectIds.length > 0 ? ' has-attached' : '')
+                          }
+                          aria-haspopup="dialog"
+                          aria-expanded={attachMenuOpen}
+                          aria-label={
+                            attachedProjectIds.length > 0
+                              ? `已引入 ${attachedProjectIds.length} 个项目，点击管理`
+                              : '引入项目'
+                          }
+                          title={
+                            attachedProjectIds.length > 0
+                              ? `已引入 ${attachedProjectIds.length} 个项目：${attachedNames.join('、')}`
+                              : '引入项目到当前会话'
+                          }
+                          disabled={submitting}
+                          onClick={() => {
+                            setModelMenuOpen(false);
+                            setModeMenuOpen(false);
+                            setAttachMenuOpen((v) => !v);
+                          }}
+                        >
+                          <Folder size={14} aria-hidden="true" />
+                          {attachedProjectIds.length > 0 && (
+                            <span className="attach-compact-count">{attachedProjectIds.length}</span>
+                          )}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className={'attach-trigger' + (attachMenuOpen ? ' is-open' : '')}
+                          aria-haspopup="dialog"
+                          aria-expanded={attachMenuOpen}
+                          aria-label="引入项目"
+                          disabled={submitting}
+                          onClick={() => {
+                            setModelMenuOpen(false);
+                            setModeMenuOpen(false);
+                            setAttachMenuOpen((v) => !v);
+                          }}
+                        >
+                          <Plus size={13} aria-hidden="true" />
+                          <span>引入项目</span>
+                        </button>
+                      )}
                       {mode === 'native' && (
                         <button
                           type="button"
@@ -2062,25 +2130,41 @@ export function AssistantView({
                               const checked = attachedProjectIds.includes(g.id);
                               const gAccess = g.accessMode ?? 'approval_required';
                               return (
-                                <button
-                                  key={g.id}
-                                  type="button"
-                                  role="option"
-                                  aria-selected={checked}
-                                  className={'attach-option' + (checked ? ' active' : '')}
-                                  onClick={() => toggleAttachedProject(g.id)}
-                                >
-                                  <span className={'attach-check-box' + (checked ? ' checked' : '')} aria-hidden="true">
-                                    {checked && <Check size={12} />}
-                                  </span>
-                                  <span className="attach-option-copy">
-                                    <strong>{g.name}</strong>
-                                    <small>
-                                      {g.members.length} 端 · {accessModeShort[gAccess]}
-                                      {g.note ? ` · ${g.note}` : ''}
-                                    </small>
-                                  </span>
-                                </button>
+                                <div key={g.id} className="attach-option-row">
+                                  <button
+                                    type="button"
+                                    role="option"
+                                    aria-selected={checked}
+                                    className={'attach-option' + (checked ? ' active' : '')}
+                                    onClick={() => toggleAttachedProject(g.id)}
+                                  >
+                                    <span className={'attach-check-box' + (checked ? ' checked' : '')} aria-hidden="true">
+                                      {checked && <Check size={12} />}
+                                    </span>
+                                    <span className="attach-option-copy">
+                                      <strong>{g.name}</strong>
+                                      <small>
+                                        {g.members.length} 端 · {accessModeShort[gAccess]}
+                                        {g.note ? ` · ${g.note}` : ''}
+                                      </small>
+                                    </span>
+                                  </button>
+                                  {onOpenWorkspaces && (
+                                    <button
+                                      type="button"
+                                      className="icon-button attach-option-edit"
+                                      aria-label={`编辑项目 ${g.name}`}
+                                      title="编辑目录与权限"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setAttachMenuOpen(false);
+                                        onOpenWorkspaces({ editId: g.id });
+                                      }}
+                                    >
+                                      <Pencil size={12} />
+                                    </button>
+                                  )}
+                                </div>
                               );
                             })
                           )}
@@ -2114,7 +2198,8 @@ export function AssistantView({
                       />
                     )}
                   </div>
-                )}
+                  );
+                })()}
                 <div className="composer-actions assistant-controls">
                   {(() => {
                     const hubSuffix = hub?.name ? ` (${hub.name})` : '';
