@@ -11,10 +11,20 @@ export interface ProjectGroup {
   name: string;
   members: ProjectDirectory[];
   revision: number;
+  isDefault?: boolean;
+  note?: string;
 }
 
 export type EditProjectGroup =
-  | { action: 'save'; name: string; members: ProjectDirectory[]; id?: string; revision?: number }
+  | {
+      action: 'save';
+      name: string;
+      members: ProjectDirectory[];
+      id?: string;
+      revision?: number;
+      isDefault?: boolean;
+      note?: string;
+    }
   | { action: 'forget'; id: string; revision: number };
 
 export function directoryKey({ hostId, cwd }: ProjectDirectory): string {

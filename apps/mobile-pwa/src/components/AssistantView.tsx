@@ -12,6 +12,7 @@ import type {
   LrTrialMetrics,
   OrcaDraft,
   PlanStep,
+  ProjectGroup,
   ResolveApprovalInput,
   SessionSummary,
   SubmitExperimentInput,
@@ -112,13 +113,13 @@ const levels = new Map(
 );
 const modeNames: Record<AgentMode, string> = {
   auto: '自动',
-  native: '桌面可见',
+  native: 'APP可见',
   background: '静默后台',
 };
 const modeOptions: Array<{ key: AgentMode; label: string; desc: string }> = [
-  { key: 'auto', label: '自动', desc: '按任务性质自动选择桌面可见或静默后台' },
-  { key: 'native', label: '桌面可见', desc: '以原生会话执行，可在桌面客户端查看与接管' },
-  { key: 'background', label: '静默后台', desc: '后台只读执行，不打扰桌面会话列表' },
+  { key: 'auto', label: '自动', desc: '按任务性质自动选择 APP 可见或静默后台' },
+  { key: 'native', label: 'APP可见', desc: '以原生会话执行，可在对应客户端 App 中查看与接管' },
+  { key: 'background', label: '静默后台', desc: '后台只读执行，不打扰客户端会话列表' },
 ];
 
 const THINKING_ORDER = [
@@ -217,6 +218,8 @@ interface AssistantProps {
   onSelectThread?: (threadId: string | null) => void;
   onNew: () => void;
   sessions: SessionSummary[];
+  groups?: ProjectGroup[];
+  onOpenWorkspaces?: () => void;
   onNative: (job: AssistantJob, session?: SessionSummary) => void;
 }
 
@@ -361,16 +364,18 @@ function NativeJobLink({ job, sessions, approvals, onNative }: Pick<AssistantPro
   </button>;
 }
 
-function Inspector({ jobs, job, hosts, onSelect, onClose }: {
+function Inspector({ jobs, job, hosts, groups = [], onSelect, onClose }: {
   jobs: AssistantJob[];
   job?: AssistantJob;
   hosts: HostInfo[];
+  groups?: ProjectGroup[];
   onSelect: (jobId: string) => void;
   onClose: () => void;
 }) {
   const target = job && jobTarget(job, hosts);
   const platform = job?.result?.platform || target?.platform;
   const hostName = job?.result?.hostName || target?.name;
+  const boundGroup = job?.projectGroupId ? groups.find((g) => g.id === job.projectGroupId) : undefined;
   return (
     <aside className="inspector" aria-label="任务详情">
       <header className="pane-title">
@@ -406,6 +411,7 @@ function Inspector({ jobs, job, hosts, onSelect, onClose }: {
                 {job.plan.cwd && <><dt>项目目录</dt><dd className="mono">{job.plan.cwd}</dd></>}
               </>}
               {job.strictNoTrace && <><dt>无痕校验</dt><dd>已开启（仅允许已验证隔离通道）</dd></>}
+              {job.projectGroupId && <><dt>工作目录</dt><dd>{boundGroup?.name || job.projectGroupId}</dd></>}
               {job.result && <>
                 <dt>耗时</dt><dd>{job.result.elapsedMs} ms</dd>
                 <dt>退出码</dt><dd>{job.result.exitCode}</dd>
@@ -914,6 +920,8 @@ export function AssistantView({
   onSelectThread,
   onNew,
   sessions,
+  groups = [],
+  onOpenWorkspaces,
   onNative,
 }: AssistantProps) {
   const latest = jobs.at(-1);
@@ -924,6 +932,8 @@ export function AssistantView({
   const [mode, setMode] = useState<AgentMode>(seed ? 'native' : latest?.mode ?? 'auto');
   const [strictNoTrace, setStrictNoTrace] = useState(false);
   const [cwd, setCwd] = useState(orcaDraft?.cwd ?? seed?.cwd ?? latest?.cwd ?? '');
+  const [projectGroupId, setProjectGroupId] = useState(latest?.projectGroupId ?? '');
+  const [customPathOpen, setCustomPathOpen] = useState(Boolean(orcaDraft?.cwd || seed?.cwd || latest?.cwd));
   const [editingJobId, setEditingJobId] = useState<string | null>(null);
   const [editedGoal, setEditedGoal] = useState('');
   const [turnBusyId, setTurnBusyId] = useState<string | null>(null);
@@ -1103,12 +1113,13 @@ export function AssistantView({
     if (blocked) return;
     const goal = draft.trim();
     const previous = retry.current;
-    const project = mode === 'native' ? cwd.trim() || undefined : undefined;
+    const project = mode === 'native' && !projectGroupId ? cwd.trim() || undefined : undefined;
+    const activeGroupId = mode !== 'background' ? projectGroupId || undefined : undefined;
     const effectiveStrictNoTrace = mode !== 'native' && strictNoTrace ? true : undefined;
     const request = previous && previous.goal === goal && previous.assistant === selected &&
       previous.model === (model || undefined) && previous.thinking === (thinking || undefined) &&
       previous.mode === mode && previous.strictNoTrace === effectiveStrictNoTrace &&
-      previous.cwd === project
+      previous.cwd === project && previous.projectGroupId === activeGroupId
       ? previous
       : {
           goal,
@@ -1116,6 +1127,7 @@ export function AssistantView({
           mode,
           ...(effectiveStrictNoTrace ? { strictNoTrace: true } : {}),
           cwd: project,
+          ...(activeGroupId ? { projectGroupId: activeGroupId } : {}),
           model: model || undefined,
           thinking: thinking || undefined,
           requestId: newRequestId(),
@@ -1238,6 +1250,8 @@ export function AssistantView({
             setDraft('');
             setMode('auto');
             setCwd('');
+            setProjectGroupId('');
+            setCustomPathOpen(false);
             setError('');
             setEditingJobId(null);
             retry.current = null;
@@ -1295,6 +1309,40 @@ export function AssistantView({
                         <input className="input mono" placeholder="目录（可选）" value={st.cwd}
                           onChange={(e) => setSubtasks(prev => prev.map((x, i) => i === idx ? { ...x, cwd: e.target.value } : x))} />
                       </div>
+                      {groups.length > 0 && (
+                        <div className="ws-quick-fill">
+                          <Folder size={13} aria-hidden="true" />
+                          <select
+                            className="select"
+                            aria-label={`子任务 ${idx + 1} 从已登记目录填入`}
+                            value=""
+                            onChange={(e) => {
+                              const picked = e.target.value;
+                              if (!picked) return;
+                              const sep = picked.indexOf('::');
+                              const pickedHost = picked.slice(0, sep);
+                              const pickedCwd = picked.slice(sep + 2);
+                              setSubtasks((prev) =>
+                                prev.map((x, i) =>
+                                  i === idx ? { ...x, hostId: pickedHost, cwd: pickedCwd } : x,
+                                ),
+                              );
+                            }}
+                          >
+                            <option value="">从已登记工作目录一键填入…</option>
+                            {groups.flatMap((g) =>
+                              g.members.map((m) => {
+                                const hName = hosts.find((h) => h.hostId === m.hostId)?.name ?? m.hostId;
+                                return (
+                                  <option key={`${g.id}:${m.hostId}:${m.cwd}`} value={`${m.hostId}::${m.cwd}`}>
+                                    {g.name} · {hName} · {m.cwd}
+                                  </option>
+                                );
+                              }),
+                            )}
+                          </select>
+                        </div>
+                      )}
                       <textarea className="textarea" rows={2} style={{ marginTop: 6 }} placeholder="只读输入材料切片 (inputSlice)"
                         value={st.inputSlice}
                         onChange={(e) => setSubtasks(prev => prev.map((x, i) => i === idx ? { ...x, inputSlice: e.target.value } : x))} />
@@ -1365,6 +1413,35 @@ export function AssistantView({
                     <label className="field">项目目录（用于核对代码提交）
                       <input className="input mono" required value={expCwd} onChange={(e) => setExpCwd(e.target.value)} />
                     </label>
+                    {groups.length > 0 && (
+                      <div className="ws-quick-fill" style={{ gridColumn: '1 / -1' }}>
+                        <Folder size={13} aria-hidden="true" />
+                        <select
+                          className="select"
+                          aria-label="实验从已登记目录填入"
+                          value=""
+                          onChange={(e) => {
+                            const picked = e.target.value;
+                            if (!picked) return;
+                            const sep = picked.indexOf('::');
+                            setExpHostId(picked.slice(0, sep));
+                            setExpCwd(picked.slice(sep + 2));
+                          }}
+                        >
+                          <option value="">从已登记多端工作目录一键填入…</option>
+                          {groups.flatMap((g) =>
+                            g.members.map((m) => {
+                              const hName = hosts.find((h) => h.hostId === m.hostId)?.name ?? m.hostId;
+                              return (
+                                <option key={`${g.id}:${m.hostId}:${m.cwd}`} value={`${m.hostId}::${m.cwd}`}>
+                                  {g.name} · {hName} · {m.cwd}
+                                </option>
+                              );
+                            }),
+                          )}
+                        </select>
+                      </div>
+                    )}
                     <label className="field">合成数据集
                       <select className="select" value={expDataset} onChange={(e) => setExpDataset(e.target.value as 'synth-xor-v1' | 'synth-quad-v1')}>
                         <option value="synth-xor-v1">synth-xor-v1</option>
@@ -1682,17 +1759,102 @@ export function AssistantView({
                   disabled={submitting}
                   placeholder={busy ? '等待当前任务完成…' : '输入任务或继续提问…'}
                 />
-                {mode === 'native' && (
-                  <label className="composer-project">
-                    <Folder size={15} />
-                    <input
-                      aria-label="原生会话项目目录"
-                      value={cwd}
-                      disabled={submitting}
-                      placeholder="执行机上的项目目录，留空使用默认目录"
-                      onChange={(e) => setCwd(e.target.value)}
-                    />
-                  </label>
+                {(mode === 'native' || Boolean(projectGroupId)) && (
+                  <div className="composer-project-bar">
+                    <div className="composer-project-row">
+                      <Folder size={15} className="ws-bar-icon" aria-hidden="true" />
+                      <select
+                        className="ws-picker-select"
+                        aria-label="选择工作目录"
+                        disabled={submitting}
+                        value={
+                          customPathOpen
+                            ? '__custom__'
+                            : projectGroupId
+                              ? `group:${projectGroupId}`
+                              : cwd
+                                ? '__custom__'
+                                : ''
+                        }
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (!val) {
+                            setProjectGroupId('');
+                            setCwd('');
+                            setCustomPathOpen(false);
+                          } else if (val === '__custom__') {
+                            setProjectGroupId('');
+                            setCustomPathOpen(true);
+                          } else if (val.startsWith('group:')) {
+                            setProjectGroupId(val.slice('group:'.length));
+                            setCwd('');
+                            setCustomPathOpen(false);
+                          } else if (val.startsWith('dir:')) {
+                            const rest = val.slice('dir:'.length);
+                            const sep = rest.indexOf('::');
+                            setProjectGroupId('');
+                            setCwd(rest.slice(sep + 2));
+                            setCustomPathOpen(true);
+                          }
+                        }}
+                      >
+                        <option value="">默认目录（按设备自动匹配）</option>
+                        {groups.map((g) => (
+                          <option key={g.id} value={`group:${g.id}`}>
+                            [多端] {g.name}{g.isDefault ? ' · 默认' : ''} ({g.members.length} 端)
+                          </option>
+                        ))}
+                        {groups.flatMap((g) =>
+                          g.members.map((m) => {
+                            const hName = hosts.find((h) => h.hostId === m.hostId)?.name ?? m.hostId;
+                            return (
+                              <option key={`${g.id}:${m.hostId}:${m.cwd}`} value={`dir:${m.hostId}::${m.cwd}`}>
+                                {hName} · {m.cwd}
+                              </option>
+                            );
+                          }),
+                        )}
+                        <option value="__custom__">手动输入路径…</option>
+                      </select>
+                      {onOpenWorkspaces && (
+                        <button
+                          type="button"
+                          className="btn workspace-manage-btn"
+                          aria-label="管理多端工作目录"
+                          onClick={onOpenWorkspaces}
+                        >
+                          管理
+                        </button>
+                      )}
+                    </div>
+                    {projectGroupId && !customPathOpen && (() => {
+                      const activeGroup = groups.find((g) => g.id === projectGroupId);
+                      if (!activeGroup) return null;
+                      return (
+                        <div className="workspace-pills">
+                          {activeGroup.members.map((m) => {
+                            const hName = hosts.find((h) => h.hostId === m.hostId)?.name ?? m.hostId;
+                            const leaf = m.cwd.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || m.cwd;
+                            return (
+                              <span key={`${m.hostId}:${m.cwd}`} className="badge" title={m.cwd}>
+                                {hName} · {leaf}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
+                    {(customPathOpen || (cwd && !projectGroupId)) && (
+                      <input
+                        className="ws-custom-input mono"
+                        aria-label="原生会话项目目录"
+                        value={cwd}
+                        disabled={submitting}
+                        placeholder="执行机上的项目绝对路径，留空使用默认目录"
+                        onChange={(e) => setCwd(e.target.value)}
+                      />
+                    )}
+                  </div>
                 )}
                 <div className="composer-actions assistant-controls">
                   <label className="model-select assistant-picker" title={'选择主控机上的助理' + (selected ? ' · ' + assistantNames[selected] : '')}>
@@ -1971,7 +2133,7 @@ export function AssistantView({
 
                         <div className="mode-strict-footer">
                           {mode === 'native' ? (
-                            <p className="mtp-thinking-note">桌面可见模式会保留原生会话，不适用严格无痕。</p>
+                            <p className="mtp-thinking-note">APP可见模式会保留原生会话，不适用严格无痕。</p>
                           ) : (
                             <button
                               type="button"
@@ -2000,7 +2162,7 @@ export function AssistantView({
         )}
       </section>
       {showInspector && <button className="inspector-scrim" aria-label="收起详情" onClick={() => setShowInspector(false)} />}
-      <Inspector jobs={jobs} job={inspected} hosts={hosts} onSelect={setInspecting} onClose={() => setShowInspector(false)} />
+      <Inspector jobs={jobs} job={inspected} hosts={hosts} groups={groups} onSelect={setInspecting} onClose={() => setShowInspector(false)} />
     </div>
   );
 }

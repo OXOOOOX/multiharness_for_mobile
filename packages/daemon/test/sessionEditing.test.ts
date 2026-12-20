@@ -298,3 +298,137 @@ test('JobCoordinator enforces strictNoTrace for background agent dispatches', as
   assert.equal(allowedDone?.status, 'awaiting_approval');
   assert.equal(allowedDone?.strictNoTrace, true);
 });
+
+test('editProjectGroup tracks default/note and JobCoordinator resolves workspace cwd', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-ws-route-'));
+  const store = new SqliteStore(path.join(dir, 'db.sqlite'));
+  const host = makeHost();
+  store.upsertHost(host);
+
+  const g1 = store.editProjectGroup({
+    action: 'save',
+    name: 'Alpha',
+    members: [{ hostId: 'mac-hub', cwd: '/work/alpha' }],
+    isDefault: true,
+    note: '主项目',
+  }).saved!;
+  assert.equal(g1.isDefault, true);
+  assert.equal(g1.note, '主项目');
+
+  const g2Res = store.editProjectGroup({
+    action: 'save',
+    name: 'Beta',
+    members: [{ hostId: 'mac-hub', cwd: '/work/beta' }],
+    isDefault: true,
+  });
+  const g2 = g2Res.saved!;
+  assert.equal(g2.isDefault, true);
+  assert.equal(g2Res.groups.find((g) => g.id === g1.id)?.isDefault, undefined);
+
+  const gUnbound = store.editProjectGroup({
+    action: 'save',
+    name: 'WinOnly',
+    members: [{ hostId: 'mac-hub', cwd: '/work/other' }],
+  }).saved!;
+  // Add a fake second host and bind only to it
+  const winHost: HostInfo = { ...host, hostId: 'win-spoke', name: 'BBK', platform: 'win32', mode: 'spoke' };
+  store.upsertHost(winHost);
+  const gWin = store.editProjectGroup({
+    action: 'save',
+    id: gUnbound.id,
+    revision: gUnbound.revision,
+    name: 'WinOnly',
+    members: [{ hostId: 'win-spoke', cwd: 'C:\\work\\winonly' }],
+  }).saved!;
+
+  const coordinator = new JobCoordinator({
+    hubHostId: 'mac-hub',
+    store,
+    approvals: new ApprovalGate(store),
+    hosts: () => [host, winHost],
+    publish: () => {},
+    dispatch: async () => undefined,
+    plan: async (input) => ({
+      kind: 'agent',
+      hostId: 'mac-hub',
+      harness: 'codex',
+      mode: 'native',
+      prompt: input.goal,
+      message: '原生执行',
+      ...(input.goal.includes('use-alpha') ? { projectGroupId: g1.id } : {}),
+    }),
+  });
+  t.after(async () => {
+    await coordinator.close();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  const waitDone = async (jobId: string) => {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      const current = store.getJob(jobId);
+      if (current && current.status !== 'planning') return current;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    return store.getJob(jobId);
+  };
+
+  // Explicit projectGroupId resolves its host directory
+  const j1 = await waitDone(
+    coordinator.submit({
+      requestId: 'ws_explicit',
+      goal: 'check repo',
+      assistant: 'codex',
+      mode: 'native',
+      projectGroupId: g1.id,
+    }).id,
+  );
+  assert.equal(j1?.status, 'awaiting_approval');
+  assert.equal(j1?.plan?.kind, 'agent');
+  if (j1?.plan?.kind === 'agent') {
+    assert.equal(j1.plan.cwd, '/work/alpha');
+    assert.equal(j1.plan.projectGroupId, g1.id);
+  }
+
+  // Planner-selected projectGroupId resolves matching host directory
+  const j2 = await waitDone(
+    coordinator.submit({
+      requestId: 'ws_planner',
+      goal: 'use-alpha please',
+      assistant: 'codex',
+      mode: 'native',
+    }).id,
+  );
+  assert.equal(j2?.status, 'awaiting_approval');
+  if (j2?.plan?.kind === 'agent') {
+    assert.equal(j2.plan.cwd, '/work/alpha');
+  }
+
+  // Falls back to default workspace group (Beta)
+  const j3 = await waitDone(
+    coordinator.submit({
+      requestId: 'ws_default',
+      goal: 'default project',
+      assistant: 'codex',
+      mode: 'native',
+    }).id,
+  );
+  assert.equal(j3?.status, 'awaiting_approval');
+  if (j3?.plan?.kind === 'agent') {
+    assert.equal(j3.plan.cwd, '/work/beta');
+  }
+
+  // Explicit projectGroupId unbound on target host fails with a clear message
+  const j4 = await waitDone(
+    coordinator.submit({
+      requestId: 'ws_unbound',
+      goal: 'check win only',
+      assistant: 'codex',
+      mode: 'native',
+      projectGroupId: gWin.id,
+    }).id,
+  );
+  assert.equal(j4?.status, 'failed');
+  assert.match(j4?.error ?? '', /尚未在 Mac 上绑定工作目录/);
+});

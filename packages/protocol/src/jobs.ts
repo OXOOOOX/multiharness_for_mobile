@@ -5,7 +5,7 @@ export type AssistantPlan =
   | { kind: 'reply'; message: string }
   | { kind: 'train-smoke'; hostId: string; message: string }
   | { kind: 'agent'; hostId: string; harness: AssistantKind; prompt: string; message: string;
-      mode?: 'native' | 'background'; cwd?: string };
+      mode?: 'native' | 'background'; cwd?: string; projectGroupId?: string };
 
 export interface SubmitJobInput {
   requestId: string;
@@ -18,6 +18,7 @@ export interface SubmitJobInput {
   mode?: AgentMode;
   strictNoTrace?: boolean;
   cwd?: string;
+  projectGroupId?: string;
 }
 
 export interface ForkAssistantThreadInput {
@@ -32,6 +33,7 @@ export interface ForkAssistantThreadInput {
   mode?: AgentMode;
   strictNoTrace?: boolean;
   cwd?: string;
+  projectGroupId?: string;
   requestId?: string;
 }
 

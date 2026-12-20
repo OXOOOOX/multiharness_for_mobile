@@ -37,6 +37,7 @@ import {
 import { HostBar, HostDetail, navigation, type TabKey } from './components/HostBar';
 import { AssistantView } from './components/AssistantView';
 import { ConnectModal } from './components/ConnectModal';
+import { WorkspaceManagerModal } from './components/WorkspaceManagerModal';
 import { BotLinks } from './components/BotPanel';
 import { ProjectSessions } from './components/ProjectSessions';
 import type { NativeLink } from './components/NativeSessions';
@@ -100,6 +101,7 @@ function Workspace({
   const [orcaDraft, setOrcaDraft] = useState<OrcaDraft | null>(null);
   const [nativeLink, setNativeLink] = useState<NativeLink>();
   const [showConnectModal, setShowConnectModal] = useState(false);
+  const [showWorkspaces, setShowWorkspaces] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
 
   const [hosts, setHosts] = useState<HostInfo[]>([]);
@@ -301,17 +303,18 @@ function Workspace({
   }, [wsStatus, api]);
 
   useEffect(() => {
-    if (!deviceId && !showConnectModal && !showNav) return;
+    if (!deviceId && !showConnectModal && !showWorkspaces && !showNav) return;
     const close = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setDeviceId(null);
         setShowConnectModal(false);
+        setShowWorkspaces(false);
         setShowNav(false);
       }
     };
     window.addEventListener('keydown', close);
     return () => window.removeEventListener('keydown', close);
-  }, [deviceId, showConnectModal, showNav]);
+  }, [deviceId, showConnectModal, showWorkspaces, showNav]);
 
   useEffect(() => {
     if (!activeSessionId) return;
@@ -438,6 +441,11 @@ function Workspace({
           setShowConnectModal(true);
           setShowNav(false);
         }}
+        workspaceCount={groups.length}
+        onOpenWorkspaces={() => {
+          setShowWorkspaces(true);
+          setShowNav(false);
+        }}
       >
         <BotLinks
           bots={bots}
@@ -492,6 +500,8 @@ function Workspace({
             plans={plans}
             experiments={experiments}
             sessions={sessions}
+            groups={groups}
+            onOpenWorkspaces={() => setShowWorkspaces(true)}
             onPlanUpdated={(plan) => setPlans((prev) => upsertById(prev, plan, (p) => p.planId, true))}
             onExperimentUpdated={(exp) =>
               setExperiments((prev) => upsertById(prev, exp, (e) => e.experimentId, true))
@@ -654,6 +664,15 @@ function Workspace({
           hosts={hosts}
           onSave={handleSaveConnect}
           onClose={() => setShowConnectModal(false)}
+        />
+      )}
+      {showWorkspaces && (
+        <WorkspaceManagerModal
+          api={api}
+          hosts={hosts}
+          groups={groups}
+          onGroupsUpdated={setGroups}
+          onClose={() => setShowWorkspaces(false)}
         />
       )}
     </div>

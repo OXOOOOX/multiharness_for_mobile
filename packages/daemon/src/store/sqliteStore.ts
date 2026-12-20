@@ -389,8 +389,27 @@ export class SqliteStore {
       occupied.add(key);
       return member;
     });
-    const saved = { id: input.id ?? crypto.randomUUID(), name: input.name.trim(), members,
-      revision: input.id ? input.revision! + 1 : 1 };
+    const note = input.note === undefined ? '' : typeof input.note === 'string' ? input.note.trim() : '';
+    if (input.note !== undefined && (typeof input.note !== 'string' || note.length > 240)) {
+      throw new Error('项目备注不能超过 240 个字符。');
+    }
+    const isDefault = Boolean(input.isDefault);
+    if (isDefault) {
+      for (const other of groups) {
+        if (other.id !== input.id && other.isDefault) {
+          const { isDefault: _removed, ...rest } = other;
+          this.db.prepare('UPDATE project_groups SET payload=? WHERE id=?').run(JSON.stringify(rest), other.id);
+        }
+      }
+    }
+    const saved: ProjectGroup = {
+      id: input.id ?? crypto.randomUUID(),
+      name: input.name.trim(),
+      members,
+      revision: input.id ? input.revision! + 1 : 1,
+      ...(isDefault ? { isDefault: true } : {}),
+      ...(note ? { note } : {}),
+    };
     this.db.prepare('INSERT INTO project_groups (id,payload) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload')
       .run(saved.id, JSON.stringify(saved));
     return { groups: this.listProjectGroups(), saved };

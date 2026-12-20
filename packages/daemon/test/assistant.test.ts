@@ -35,6 +35,18 @@ test('assistant only dispatches registered capabilities to unambiguous online ho
     assert.throws(() => parseAssistantPlan(JSON.stringify(plan), [bbk]));
   }
   assert.throws(() => parseAssistantPlan('Here is your request ' + JSON.stringify(train), [bbk]));
+  const registeredGroups = [{ id: 'grp-1', name: 'Demo', members: [{ hostId: bbk.hostId, cwd: 'C:\\demo' }], revision: 1 }];
+  assert.deepEqual(
+    parseAssistantPlan(JSON.stringify({ ...delegate, mode: 'native', projectGroupId: 'grp-1' }), [
+      { ...bbk, harnesses: [{ ...bbk.harnesses[0], acp: true }] },
+    ], registeredGroups),
+    { ...delegate, mode: 'native', projectGroupId: 'grp-1' },
+  );
+  assert.throws(() =>
+    parseAssistantPlan(JSON.stringify({ ...delegate, mode: 'native', projectGroupId: 'grp-unknown' }), [
+      { ...bbk, harnesses: [{ ...bbk.harnesses[0], acp: true }] },
+    ], registeredGroups),
+  );
 });
 
 test('a cancelled read-only request cannot start the CLI', async () => {

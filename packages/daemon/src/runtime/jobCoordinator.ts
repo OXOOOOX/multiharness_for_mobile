@@ -9,6 +9,7 @@ import type {
   JobDispatch,
   JobExecution,
   JobStatus,
+  ProjectGroup,
   RewindAssistantThreadInput,
   SourceKind,
   SubmitJobInput,
@@ -67,7 +68,12 @@ function computePlanDigest(plan: AssistantPlan): string {
 
 // Only a user or the chosen computer can supply the project directory. Bind
 // this before approval so reconnects always use the same host, mode and path.
-function bindPlan(job: AssistantJob, proposal: JobDispatch['plan'], target: HostInfo): JobDispatch['plan'] {
+function bindPlan(
+  job: AssistantJob,
+  proposal: JobDispatch['plan'],
+  target: HostInfo,
+  projectGroups: ProjectGroup[] = [],
+): JobDispatch['plan'] {
   if (proposal.kind === 'train-smoke') {
     if (job.mode === 'native') throw new Error('原生会话不能自动改派为后台训练任务。');
     return proposal;
@@ -78,9 +84,39 @@ function bindPlan(job: AssistantJob, proposal: JobDispatch['plan'], target: Host
   const agent = target.harnesses.find(h => h.kind === proposal.harness && h.available);
   if (!agent || (mode === 'native' && !agent.acp)) throw new Error('所选设备不支持该 Agent 或执行模式。');
   if (mode === 'background') return { ...proposal, mode };
-  const cwd = job.cwd ?? target.nativeCwd;
+
+  let cwd = job.cwd;
+  let resolvedGroupId: string | undefined;
+  if (!cwd && job.projectGroupId) {
+    const group = projectGroups.find(g => g.id === job.projectGroupId);
+    const member = group?.members.find(m => m.hostId === target.hostId);
+    if (!member) {
+      throw new Error(
+        `项目「${group?.name ?? job.projectGroupId}」尚未在 ${target.name} 上绑定工作目录，请先在「多端工作目录」中添加或手动指定路径。`,
+      );
+    }
+    cwd = member.cwd;
+    resolvedGroupId = group!.id;
+  }
+  if (!cwd && proposal.projectGroupId) {
+    const group = projectGroups.find(g => g.id === proposal.projectGroupId);
+    const member = group?.members.find(m => m.hostId === target.hostId);
+    if (member) {
+      cwd = member.cwd;
+      resolvedGroupId = group!.id;
+    }
+  }
+  if (!cwd) {
+    const defaultGroup = projectGroups.find(g => g.isDefault);
+    const member = defaultGroup?.members.find(m => m.hostId === target.hostId);
+    if (member) {
+      cwd = member.cwd;
+      resolvedGroupId = defaultGroup!.id;
+    }
+  }
+  if (!cwd) cwd = target.nativeCwd;
   if (!isProjectPath(cwd, target.platform)) throw new Error('请为原生会话指定执行设备上的绝对项目路径。');
-  return { ...proposal, mode, cwd };
+  return { ...proposal, mode, cwd, ...(resolvedGroupId ? { projectGroupId: resolvedGroupId } : {}) };
 }
 
 export class JobCoordinator {
@@ -122,7 +158,12 @@ export class JobCoordinator {
     if (!['auto', 'native', 'background'].includes(mode)) throw new Error('无效的执行模式。');
     if (input.cwd !== undefined && (typeof input.cwd !== 'string' || input.cwd.length > 4096 ||
         /[\x00-\x1f]/.test(input.cwd))) throw new Error('无效的执行目录。');
+    if (input.projectGroupId !== undefined && (typeof input.projectGroupId !== 'string' ||
+        input.projectGroupId.length > 120 || /[\x00-\x1f]/.test(input.projectGroupId))) {
+      throw new Error('无效的多端工作目录 ID。');
+    }
     const cwd = input.cwd?.trim() || undefined;
+    const projectGroupId = input.projectGroupId?.trim() || undefined;
     if (mode === 'background' && cwd) throw new Error('后台任务使用独立临时目录。');
     const id = 'job_' + requestId;
     const existing = this.deps.store.getJob(id);
@@ -130,7 +171,7 @@ export class JobCoordinator {
       if (existing.goal !== goal || existing.assistant !== assistant || existing.threadId !== (threadId ?? id) ||
           existing.model !== model || existing.thinking !== thinking ||
           (existing.mode ?? 'auto') !== mode || Boolean(existing.strictNoTrace) !== strictNoTrace ||
-          existing.cwd !== cwd) {
+          existing.cwd !== cwd || existing.projectGroupId !== projectGroupId) {
         throw new Error('请求 ID 已用于另一条消息。');
       }
       return existing;
@@ -145,6 +186,7 @@ export class JobCoordinator {
     ) : [];
     const job: AssistantJob = {
       id, requestId, goal, assistant, model, thinking, mode, cwd, threadId: threadId ?? id, status: 'planning',
+      ...(projectGroupId ? { projectGroupId } : {}),
       ...(strictNoTrace ? { strictNoTrace: true } : {}),
       logs: [], createdAt: now(), updatedAt: now(),
     };
@@ -200,6 +242,7 @@ export class JobCoordinator {
         mode: input.mode ?? 'auto',
         strictNoTrace: input.strictNoTrace,
         cwd: input.cwd,
+        projectGroupId: input.projectGroupId,
       });
       const tagged: AssistantJob = {
         ...created,
@@ -242,6 +285,7 @@ export class JobCoordinator {
         mode: input.mode ?? 'auto',
         strictNoTrace: input.strictNoTrace,
         cwd: input.cwd,
+        projectGroupId: input.projectGroupId,
       });
       newJob = {
         ...submitted,
@@ -295,10 +339,11 @@ export class JobCoordinator {
 
   private async prepare(job: AssistantJob, hosts: HostInfo[], history: string[]): Promise<void> {
     const signal = this.shutdown.signal;
+    const projectGroups = this.deps.store.listProjectGroups();
     const antigravityContext = this.deps.resolveAntigravityContext?.(job.goal, history);
     const proposal = await (this.deps.plan ?? planAssistant)({
       goal: job.goal, assistant: job.assistant, mode: job.mode, hosts, history, signal,
-      model: job.model, thinking: job.thinking,
+      model: job.model, thinking: job.thinking, projectGroups,
       ...(antigravityContext ? { antigravityContext } : {}),
     });
     signal.throwIfAborted();
@@ -311,7 +356,7 @@ export class JobCoordinator {
 
     const target = this.deps.hosts().find(host => host.hostId === proposal.hostId && host.online);
     if (!target) throw new Error('目标设备当前不在线。');
-    const plan = bindPlan(job, proposal, target);
+    const plan = bindPlan(job, proposal, target, projectGroups);
     if (job.strictNoTrace && plan.kind === 'agent' && plan.mode !== 'native') {
       const sourceKind = harnessToSourceKind(plan.harness);
       const cap = target.capabilities?.find((c) => c.sourceKind === sourceKind);
