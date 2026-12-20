@@ -155,6 +155,25 @@ export function ApprovalsView({ approvals, jobs, hosts, connected, onResolve }: 
                   <Check size={15} />
                   <span>批准</span>
                 </button>
+                {!jobs.some((job) => job.approvalId === apr.id) && (
+                  <button
+                    className="btn"
+                    type="button"
+                    disabled={!connected || offline || busy || expiredByClock}
+                    title="批准本次操作，并在本会话内自动放行安全的纯只读检索命令"
+                    onClick={() =>
+                      void resolve({
+                        approvalId: apr.id,
+                        decision: 'approve',
+                        approveScope: 'session_readonly',
+                        note: notes[apr.id]?.trim() || '批准并放行本会话只读',
+                      })
+                    }
+                  >
+                    <ShieldCheck size={15} />
+                    <span>批准并放行本会话只读</span>
+                  </button>
+                )}
                 <button
                   className="btn primary"
                   type="button"

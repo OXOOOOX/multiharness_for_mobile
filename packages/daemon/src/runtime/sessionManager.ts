@@ -6,6 +6,7 @@ import type {
   CreateSessionInput,
   ForkSessionInput,
   HostInfo,
+  ProjectAccessMode,
   RewindSessionInput,
   SessionEvent,
   SessionEventPayload,
@@ -34,10 +35,85 @@ export interface SessionManagerHooks {
   onUsageRecorded?: (usage: UsageRecord) => void;
 }
 
+export function isCatastrophicCommand(commandOrAction: string): boolean {
+  const text = commandOrAction.trim();
+  if (!text) return false;
+  return (
+    /\brm\s+-[a-z]*r[a-z]*f?\s+(?:\/|~|\$home|\*|c:\\)/i.test(text) ||
+    /\bremove-item\b[^\n;]*(?:-recurse\b)[^\n;]*(?:['"]?c:\\['"]?(?:\s|$)|\$env:userprofile\b|\$home\b)/i.test(text) ||
+    /\b(?:mkfs|diskpart|bcdedit|shutdown|restart-computer|stop-computer)\b/i.test(text) ||
+    /\bformat\s+[a-z]:/i.test(text) ||
+    /\bdd\s+if=/i.test(text) ||
+    /\breg\s+delete\s+hklm\b/i.test(text)
+  );
+}
+
+function extractCommandFields(commandOrAction: string, fallbackCwd: string): { cmd: string; cwd: string } {
+  try {
+    const parsed = JSON.parse(commandOrAction) as { command?: unknown; cwd?: unknown };
+    if (parsed && typeof parsed === 'object') {
+      return {
+        cmd: typeof parsed.command === 'string' ? parsed.command : commandOrAction,
+        cwd: typeof parsed.cwd === 'string' && parsed.cwd.trim() ? parsed.cwd.trim() : fallbackCwd,
+      };
+    }
+  } catch {
+    // Plain command string.
+  }
+  return { cmd: commandOrAction, cwd: fallbackCwd };
+}
+
+export function isSafeReadOnlyCommand(
+  title: string,
+  commandOrAction: string,
+  diffPreview?: string,
+): boolean {
+  if (diffPreview && diffPreview.trim().length > 0) return false;
+  if (isCatastrophicCommand(commandOrAction)) return false;
+  const { cmd } = extractCommandFields(commandOrAction, '');
+  const combined = `${cmd}\n${title}`;
+  if (isCatastrophicCommand(combined)) return false;
+  // Reject write/mutation/install/download indicators.
+  const mutationPattern =
+    /(?:^|[^0-9.])>>?(?!&)|\b(?:out-file|set-content|add-content|clear-content|remove-item|new-item|copy-item|move-item|rename-item|set-itemproperty|new-itemproperty|remove-itemproperty|stop-process|start-process|invoke-webrequest|invoke-restmethod|iwr|irm|curl|wget)\b|(?<!\.)\b(?:rm|mv|cp|del|erase|mkdir|rmdir|rd|touch|chmod|chown|truncate|tee|dd)\b|\bmd\s+[^|\n;]+|\bgit\s+(?:commit|push|reset|clean|checkout|switch|merge|rebase|cherry-pick|add|apply|rm|mv|tag)\b|\b(?:pip|pip3|npm|pnpm|yarn)\s+(?:install|uninstall|update|publish)\b|urllib\.request|requests\.(?:post|put|patch|delete)|open\([^)]*['"][wax+]|write_text\s*\(|write_bytes\s*\(|\.unlink\s*\(|\.rmdir\s*\(|shutil\.(?:rmtree|copy|move)|os\.(?:remove|unlink|rename|replace|makedirs|mkdir)|zipfile\.ZipFile\([^)]*['"][wa]/i;
+  // Allow PowerShell comparison operators like -> / -gt / -ge and safe stderr redirects 2>&1 / 2>$null.
+  const sanitized = cmd
+    .replace(/\b2>&1\b/g, '')
+    .replace(/\b2>\s*\$null\b/gi, '')
+    .replace(/->/g, '')
+    .replace(/=>/g, '');
+  if (mutationPattern.test(sanitized)) return false;
+
+  // Must match an explicit read-only inspection verb or read-only sqlite/python pattern.
+  const readOnlyPattern =
+    /\b(?:get-content|get-childitem|select-string|test-path|get-item|get-itemproperty|get-location|resolve-path|measure-object|format-list|format-table|select-object|where-object|sort-object|rg|ripgrep|findstr|type|dir|cat|ls|head|tail|wc|grep|find|stat|jq|pwd|whoami|get-date)\b|\bgit\s+(?:status|log|diff|show|branch|rev-parse)\b|\bsqlite3\b|mode=ro|query_only\s*=\s*on/i;
+  return readOnlyPattern.test(cmd);
+}
+
+export function isWithinWorkspaceCommand(commandOrAction: string, sessionCwd: string): boolean {
+  if (isCatastrophicCommand(commandOrAction)) return false;
+  const { cmd, cwd } = extractCommandFields(commandOrAction, sessionCwd);
+  const norm = (p: string) => {
+    const win = /^[a-z]:[\\/]|^\\\\/i.test(p);
+    const cleaned = (win ? p.replace(/\\/g, '/').toLowerCase() : p).replace(/\/+$/, '');
+    return cleaned || '/';
+  };
+  const base = norm(sessionCwd);
+  const target = norm(cwd);
+  if (target !== base && !target.startsWith(`${base}/`)) return false;
+  // Reject obvious out-of-workspace targets in the command body.
+  if (/%temp%|%tmp%|\$env:temp|\$env:tmp|environ\[['"](?:temp|tmp)['"]\]|\.\.[\\/]\.\.|\/etc\/|[a-z]:\\windows\\/i.test(cmd)) {
+    return false;
+  }
+  return true;
+}
+
 export class SessionManager {
   readonly native?: NativeSessions;
   readonly bridgeSessions?: BridgeSessions;
   private readonly sessionQueues = new Map<string, TurnQueue>();
+  private readonly sessionAccessModes = new Map<string, ProjectAccessMode>();
+  private readonly sessionReadOnlyGrants = new Set<string>();
   private closing = false;
 
   constructor(
@@ -60,7 +136,7 @@ export class SessionManager {
       this.native = new NativeSessions(nativeHost, store, {
         save: s => this.emitSession(s),
         running: id => this.sessionQueues.has(id),
-        start: (id, prompt, approved) => this.enqueueTurn(id, prompt, approved),
+        start: (id, prompt, approved, accessMode) => this.enqueueTurn(id, prompt, approved, accessMode),
         abort: id => this.abortSession(id),
       }, nativeRoot);
     }
@@ -396,8 +472,20 @@ export class SessionManager {
     }
   }
 
-  private enqueueTurn(sessionId: string, prompt: string, approved = false): Promise<void> {
+  grantSessionReadOnly(sessionId: string): void {
+    this.sessionReadOnlyGrants.add(sessionId);
+  }
+
+  private enqueueTurn(
+    sessionId: string,
+    prompt: string,
+    approved = false,
+    accessMode?: ProjectAccessMode,
+  ): Promise<void> {
     if (this.closing) throw new Error('Daemon shutting down');
+    if (accessMode) {
+      this.sessionAccessModes.set(sessionId, accessMode);
+    }
     const previous = this.sessionQueues.get(sessionId);
     // One abort cancels the running turn and every prompt already queued behind it.
     const abortController = previous && !previous.abortController.signal.aborted
@@ -411,7 +499,10 @@ export class SessionManager {
     const queue = { abortController, promise };
     this.sessionQueues.set(sessionId, queue);
     const release = () => {
-      if (this.sessionQueues.get(sessionId) === queue) this.sessionQueues.delete(sessionId);
+      if (this.sessionQueues.get(sessionId) === queue) {
+        this.sessionQueues.delete(sessionId);
+        this.sessionReadOnlyGrants.delete(sessionId);
+      }
     };
     void promise.then(release, release);
     return promise;
@@ -432,8 +523,34 @@ export class SessionManager {
       this.emitEvent(next, { type: 'status', status, reason });
     };
 
+    const effectiveCwd = initial.worktreePath || initial.cwd;
+
     const requestApproval: AdapterTurnContext['requestApproval'] = async (req) => {
       const cur = this.store.getSession(sessionId) ?? initial;
+      const accessMode = this.sessionAccessModes.get(sessionId);
+      if (approved && !isCatastrophicCommand(req.commandOrAction)) {
+        const autoReason =
+          accessMode === 'native_default'
+            ? 'policy:native-default'
+            : accessMode === 'workspace_write' && isWithinWorkspaceCommand(req.commandOrAction, effectiveCwd)
+              ? 'policy:workspace-write'
+              : (accessMode === 'readonly' ||
+                  accessMode === 'approval_required' ||
+                  this.sessionReadOnlyGrants.has(sessionId)) &&
+                isSafeReadOnlyCommand(req.title, req.commandOrAction, req.diffPreview)
+                ? 'policy:readonly-auto'
+                : null;
+        if (autoReason) {
+          this.emitEvent(cur, {
+            type: 'approval_resolved',
+            approvalId: `auto_${crypto.randomUUID().slice(0, 8)}`,
+            decision: 'approve',
+            note: `已按策略自动放行（${autoReason}）`,
+            resolvedBy: autoReason,
+          });
+          return { decision: 'approve', note: autoReason };
+        }
+      }
       const { approval, promise } = this.approvalGate.request({
         sessionId,
         address: cur.address,
@@ -465,8 +582,6 @@ export class SessionManager {
       text: `[Prompt] ${prompt}\n`,
     });
     updateStatus('running');
-
-    const effectiveCwd = initial.worktreePath || initial.cwd;
 
     try {
       this.checkDirectory(effectiveCwd);

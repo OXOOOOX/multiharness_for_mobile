@@ -61,6 +61,7 @@ export interface HttpApiDeps {
   launchCollabPreset: (input: CollabWorkflowPresetInput) => Promise<unknown>;
   getCapabilities: (hostId?: string) => unknown;
   probeCapabilities: (hostId?: string) => Promise<unknown>;
+  checkHostNetwork?: (hostId?: string) => Promise<unknown>;
   getOrcaStatus: () => unknown;
   getOrcaCandidates: () => Promise<unknown>;
   editOrcaBinding: (input: OrcaBindingRequest) => unknown;
@@ -327,6 +328,15 @@ export function createHttpServer(deps: HttpApiDeps): http.Server {
         if (method === 'POST' && pathname === '/api/capabilities/probe') {
           const body = await readJsonBody<{ hostId?: string }>(req);
           sendJson(res, 200, { capabilities: await deps.probeCapabilities(body.hostId) }, req, strictOrigin);
+          return;
+        }
+        if (method === 'POST' && pathname === '/api/hosts/check-network') {
+          if (!deps.checkHostNetwork) {
+            sendJson(res, 404, { error: '网络自检未启用。' }, req, strictOrigin);
+            return;
+          }
+          const body = await readJsonBody<{ hostId?: string }>(req);
+          sendJson(res, 200, await deps.checkHostNetwork(body.hostId), req, strictOrigin);
           return;
         }
         if (method === 'GET' && pathname === '/api/orca/status') {

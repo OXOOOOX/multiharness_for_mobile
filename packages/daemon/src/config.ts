@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -479,4 +481,116 @@ export async function bootstrapProxyEnvironment(options: {
     return sanitizeProxySummary(activeProxy, source);
   }
   return '直连';
+}
+
+export interface NetworkCheckTarget {
+  name: string;
+  ok: boolean;
+  status?: number;
+  latencyMs: number;
+  error?: string;
+}
+
+export interface NetworkCheckResult {
+  ok: boolean;
+  proxySummary: string;
+  checkedAt: string;
+  targets: NetworkCheckTarget[];
+}
+
+function probeHttpsViaProxy(
+  targetHost: string,
+  proxyUrl: string,
+  timeoutMs = 4000,
+): Promise<NetworkCheckTarget> {
+  const started = performance.now();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: Omit<NetworkCheckTarget, 'name' | 'latencyMs'>) => {
+      if (settled) return;
+      settled = true;
+      resolve({ name: targetHost, latencyMs: Math.round(performance.now() - started), ...res });
+    };
+    let parsed: URL;
+    try {
+      parsed = new URL(normalizeProxyUrl(proxyUrl) ?? proxyUrl);
+    } catch {
+      finish({ ok: false, error: '无效代理地址' });
+      return;
+    }
+    const headers: Record<string, string> = { Host: `${targetHost}:443` };
+    if (parsed.username || parsed.password) {
+      const auth = Buffer.from(
+        `${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`,
+      ).toString('base64');
+      headers['Proxy-Authorization'] = `Basic ${auth}`;
+    }
+    const req = http.request({
+      host: parsed.hostname,
+      port: Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80)),
+      method: 'CONNECT',
+      path: `${targetHost}:443`,
+      headers,
+      timeout: timeoutMs,
+    });
+    req.once('connect', (res, socket) => {
+      socket.destroy();
+      const status = res.statusCode ?? 0;
+      finish({ ok: status >= 200 && status < 300, status, ...(status >= 400 ? { error: `Proxy HTTP ${status}` } : {}) });
+    });
+    req.once('timeout', () => {
+      req.destroy();
+      finish({ ok: false, error: '代理连接超时' });
+    });
+    req.once('error', (err) => {
+      finish({ ok: false, error: err.message.slice(0, 120) });
+    });
+    req.end();
+  });
+}
+
+function probeHttpsDirect(targetHost: string, timeoutMs = 4000): Promise<NetworkCheckTarget> {
+  const started = performance.now();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: Omit<NetworkCheckTarget, 'name' | 'latencyMs'>) => {
+      if (settled) return;
+      settled = true;
+      resolve({ name: targetHost, latencyMs: Math.round(performance.now() - started), ...res });
+    };
+    const req = https.request(
+      { host: targetHost, port: 443, method: 'HEAD', path: '/', timeout: timeoutMs },
+      (res) => {
+        res.resume();
+        const status = res.statusCode ?? 0;
+        finish({ ok: status > 0 && status < 500, status });
+      },
+    );
+    req.once('timeout', () => {
+      req.destroy();
+      finish({ ok: false, error: '直连超时' });
+    });
+    req.once('error', (err) => {
+      finish({ ok: false, error: err.message.slice(0, 120) });
+    });
+    req.end();
+  });
+}
+
+export async function checkOutboundNetwork(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<NetworkCheckResult> {
+  const activeProxy = env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy;
+  const hostnames = ['chatgpt.com', 'daily-cloudcode-pa.googleapis.com'];
+  const targets = await Promise.all(
+    hostnames.map((host) =>
+      activeProxy ? probeHttpsViaProxy(host, activeProxy) : probeHttpsDirect(host),
+    ),
+  );
+  return {
+    ok: targets.every((t) => t.ok),
+    proxySummary: describeProxyEnv(env),
+    checkedAt: new Date().toISOString(),
+    targets,
+  };
 }

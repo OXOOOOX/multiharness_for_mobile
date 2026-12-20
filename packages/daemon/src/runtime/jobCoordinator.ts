@@ -12,6 +12,7 @@ import {
   type JobStatus,
   type ProjectDirectory,
   type ProjectGroup,
+  type ReferencedSessionRef,
   type RewindAssistantThreadInput,
   type SourceKind,
   type SubmitJobInput,
@@ -36,6 +37,7 @@ import {
   isProjectPath,
   planAssistant,
   type ProjectLiveSummary,
+  type ReferencedSessionContext,
 } from './assistant.js';
 import type { AntigravityAssistantContext } from './antigravity/adapter.js';
 
@@ -49,6 +51,7 @@ interface CoordinatorDeps {
   dispatch: (job: AssistantJob, queryOnly: boolean) => Promise<JobExecution | undefined>;
   plan?: typeof planAssistant;
   resolveAntigravityContext?: (goal: string, history: string[]) => AntigravityAssistantContext;
+  readNativeSessionContext?: (refs: ReferencedSessionRef[]) => Promise<ReferencedSessionContext[]>;
 }
 
 const executing = new Set<JobStatus>(['dispatching', 'running', 'reconnecting']);
@@ -85,7 +88,7 @@ function applyProjectScopeToPrompt(
   const effectiveAccess = member.accessMode ?? group.accessMode;
   const hasFocus = Boolean(member.focusPaths?.length);
   const hasExclude = Boolean(member.excludePaths?.length);
-  if (effectiveAccess !== 'readonly' && !hasFocus && !hasExclude) {
+  if (!effectiveAccess && !hasFocus && !hasExclude) {
     return prompt;
   }
   if (prompt.startsWith(PROJECT_SCOPE_HEADER)) {
@@ -96,14 +99,18 @@ function applyProjectScopeToPrompt(
     `- 项目：${group.name}`,
     `- 工作根目录：${member.cwd}`,
     ...(effectiveAccess === 'readonly'
-      ? ['- 文件权限：仅只读（严禁修改、创建或删除任何文件）']
+      ? ['- 文件权限：仅只读（严禁修改、创建或删除任何文件；工作区内纯只读检索命令将自动放行）']
       : effectiveAccess === 'approval_required'
-        ? ['- 文件权限：修改文件前须经确认']
+        ? ['- 文件权限：修改文件或执行写入脚本前须经确认（请直接调用工具触发 ACP 审批中心拦截，无需在正文中停下来纯文本反问；工作区内纯只读检索将自动放行）']
         : effectiveAccess === 'workspace_write'
-          ? ['- 文件权限：仅限该项目工作根目录内读写']
-          : []),
+          ? ['- 文件权限：工作根目录内可自由读写与运行项目脚本（严禁越出工作根目录或删除原始数据）']
+          : effectiveAccess === 'native_default'
+            ? ['- 文件权限：沿用原端客户端权限（信任项目，可直接按原端习惯运行项目脚本与读写，仍禁止破坏性系统操作）']
+            : []),
     ...(hasFocus ? [`- 优先搜索范围（缩小检索）：${member.focusPaths!.join(', ')}`] : []),
-    ...(hasExclude ? [`- 排除/禁访路径：${member.excludePaths!.join(', ')}`] : []),
+    ...(hasExclude
+      ? [`- 排除遍历检索路径（请勿遍历扫描以下目录源码，但调用项目既有运行时/虚拟环境解释器如 .venv 不受限）：${member.excludePaths!.join(', ')}`]
+      : []),
   ];
   return `${lines.join('\n')}\n\n${prompt}`;
 }
@@ -155,6 +162,7 @@ function buildProjectSnapshots(
             harness: s.harness,
             status: s.status,
             native: Boolean(s.native),
+            ...(s.externalSessionId ? { externalSessionId: s.externalSessionId } : {}),
             updatedAt: s.updatedAt,
           })),
         };
@@ -232,8 +240,28 @@ function bindPlan(
       resolvedMember = member;
     }
   }
+  let externalSessionId = proposal.externalSessionId;
+  if (job.continueSession && job.continueSession.hostId === target.hostId && job.continueSession.harness === proposal.harness) {
+    externalSessionId = job.continueSession.externalSessionId;
+    if (!cwd && isProjectPath(job.continueSession.cwd, target.platform)) {
+      cwd = job.continueSession.cwd;
+    }
+  }
   if (!cwd) cwd = target.nativeCwd;
   if (!isProjectPath(cwd, target.platform)) throw new Error('请为原生会话指定执行设备上的绝对项目路径。');
+  if (!resolvedGroup && cwd) {
+    for (const g of projectGroups) {
+      const m = g.members.find(
+        (mem) => mem.hostId === target.hostId && directoryKey(mem) === directoryKey({ hostId: target.hostId, cwd: cwd! }),
+      );
+      if (m) {
+        resolvedGroup = g;
+        resolvedMember = m;
+        break;
+      }
+    }
+  }
+  const effectiveAccessMode = resolvedMember?.accessMode ?? resolvedGroup?.accessMode;
   const scopedPrompt =
     resolvedGroup && resolvedMember
       ? applyProjectScopeToPrompt(proposal.prompt, resolvedGroup, resolvedMember)
@@ -244,6 +272,8 @@ function bindPlan(
     mode,
     cwd,
     ...(resolvedGroup ? { projectGroupId: resolvedGroup.id } : {}),
+    ...(effectiveAccessMode ? { accessMode: effectiveAccessMode } : {}),
+    ...(externalSessionId ? { externalSessionId } : {}),
   };
 }
 
@@ -309,6 +339,37 @@ export class JobCoordinator {
       }
       attachedList = normalized.length ? normalized : undefined;
     }
+    const normalizeSessionRef = (raw: unknown): ReferencedSessionRef => {
+      if (!raw || typeof raw !== 'object') throw new Error('引用的会话信息无效。');
+      const r = raw as Record<string, unknown>;
+      if (
+        typeof r.hostId !== 'string' || !r.hostId.trim() || r.hostId.length > 120 ||
+        typeof r.cwd !== 'string' || !r.cwd.trim() || r.cwd.length > 4096 ||
+        typeof r.externalSessionId !== 'string' || !r.externalSessionId.trim() || r.externalSessionId.length > 200 ||
+        !['codex', 'gemini', 'deepseek', 'antigravity'].includes(String(r.harness))
+      ) {
+        throw new Error('引用的会话参数无效。');
+      }
+      return {
+        hostId: r.hostId.trim(),
+        harness: r.harness as AssistantKind,
+        cwd: r.cwd.trim(),
+        externalSessionId: r.externalSessionId.trim(),
+        ...(typeof r.title === 'string' && r.title.trim() ? { title: r.title.trim().slice(0, 120) } : {}),
+      };
+    };
+    let referencedSessions: ReferencedSessionRef[] | undefined;
+    if (input.referencedSessions !== undefined) {
+      if (!Array.isArray(input.referencedSessions) || input.referencedSessions.length > 6) {
+        throw new Error('单个任务最多可引用 6 个已有会话。');
+      }
+      referencedSessions = input.referencedSessions.length
+        ? input.referencedSessions.map(normalizeSessionRef)
+        : undefined;
+    }
+    const continueSession = input.continueSession !== undefined
+      ? normalizeSessionRef(input.continueSession)
+      : undefined;
     const cwd = input.cwd?.trim() || undefined;
     let projectGroupId = input.projectGroupId?.trim() || undefined;
     if (projectGroupId && attachedList && !attachedList.includes(projectGroupId)) {
@@ -343,6 +404,8 @@ export class JobCoordinator {
       id, requestId, goal, assistant, model, thinking, mode, cwd, threadId: threadId ?? id, status: 'planning',
       ...(projectGroupId ? { projectGroupId } : {}),
       ...(attachedList ? { attachedProjectIds: attachedList } : {}),
+      ...(referencedSessions ? { referencedSessions } : {}),
+      ...(continueSession ? { continueSession } : {}),
       ...(strictNoTrace ? { strictNoTrace: true } : {}),
       logs: [], createdAt: now(), updatedAt: now(),
     };
@@ -502,10 +565,16 @@ export class JobCoordinator {
     const attachedIds = job.attachedProjectIds ?? (job.projectGroupId ? [job.projectGroupId] : []);
     const projectSnapshots = buildProjectSnapshots(projectGroups, attachedIds, hosts, this.deps.store);
     const antigravityContext = this.deps.resolveAntigravityContext?.(job.goal, history);
+    const referencedSessionContexts =
+      job.referencedSessions?.length && this.deps.readNativeSessionContext
+        ? await this.deps.readNativeSessionContext(job.referencedSessions).catch(() => [])
+        : undefined;
     const proposal = await (this.deps.plan ?? planAssistant)({
       goal: job.goal, assistant: job.assistant, mode: job.mode, hosts, history, signal,
       model: job.model, thinking: job.thinking, projectGroups,
       assistantMemory, attachedProjectIds: attachedIds, projectSnapshots,
+      ...(referencedSessionContexts?.length ? { referencedSessionContexts } : {}),
+      ...(job.continueSession ? { continueSession: job.continueSession } : {}),
       ...(antigravityContext ? { antigravityContext } : {}),
     });
     signal.throwIfAborted();

@@ -463,11 +463,11 @@ export class SqliteStore {
   // Only the hub edits these labels. Paths are revalidated on the owning device
   // whenever they are used, even if a link was saved while that device was offline.
   editProjectGroup(input: EditProjectGroup): { groups: ProjectGroup[]; saved?: ProjectGroup } {
-    const validAccessModes = new Set<string>(['readonly', 'approval_required', 'workspace_write']);
+    const validAccessModes = new Set<string>(['readonly', 'approval_required', 'workspace_write', 'native_default']);
     const parseAccessMode = (value: unknown, label: string): ProjectAccessMode | undefined => {
       if (value === undefined || value === '') return undefined;
       if (typeof value !== 'string' || !validAccessModes.has(value)) {
-        throw new Error(`${label}无效，仅支持 readonly / approval_required / workspace_write。`);
+        throw new Error(`${label}无效，仅支持 readonly / approval_required / workspace_write / native_default。`);
       }
       return value as ProjectAccessMode;
     };

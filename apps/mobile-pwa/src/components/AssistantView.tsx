@@ -14,6 +14,7 @@ import type {
   OrcaDraft,
   PlanStep,
   ProjectGroup,
+  ReferencedSessionRef,
   ResolveApprovalInput,
   SessionSummary,
   SubmitExperimentInput,
@@ -981,17 +982,22 @@ export function AssistantView({
     () => typeof window !== 'undefined' && window.innerWidth <= 540,
   );
   const attachMenuRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLFormElement>(null);
+  const [referencedSessions, setReferencedSessions] = useState<ReferencedSessionRef[]>([]);
+  const [continueSession, setContinueSession] = useState<ReferencedSessionRef | null>(null);
+  const [discoveredNative, setDiscoveredNative] = useState<ReferencedSessionRef[]>([]);
+  const [loadingNative, setLoadingNative] = useState(false);
   const [rememberedJobId, setRememberedJobId] = useState<string | null>(null);
   const [customPathOpen, setCustomPathOpen] = useState(Boolean(orcaDraft?.cwd || seed?.cwd || latest?.cwd));
   const projectGroupId = attachedProjectIds.length === 1 ? attachedProjectIds[0] : '';
 
   useEffect(() => {
-    const el = attachMenuRef.current;
+    const el = composerRef.current;
     const evaluate = (width: number) => {
       const compact =
         window.innerWidth <= 540 ||
-        width < 440 ||
-        (attachedProjectIds.length >= 3 && width < 600);
+        width < 460 ||
+        (attachedProjectIds.length >= 3 && width < 620);
       setAttachCompact(compact);
     };
     if (!el) {
@@ -1010,7 +1016,105 @@ export function AssistantView({
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [attachedProjectIds.length, groups.length, mode]);
+  }, [attachedProjectIds.length]);
+
+  const candidateSessions = useMemo(() => {
+    const map = new Map<string, ReferencedSessionRef>();
+    const add = (ref: ReferencedSessionRef) => {
+      const key = `${ref.hostId}:${ref.harness}:${ref.externalSessionId}`;
+      if (!map.has(key)) map.set(key, ref);
+    };
+    const attachedGroups = groups.filter((g) => attachedProjectIds.includes(g.id));
+    for (const ref of discoveredNative) add(ref);
+    for (const s of sessions) {
+      if (!s.externalSessionId || !['codex', 'gemini', 'deepseek', 'antigravity'].includes(s.harness)) continue;
+      const inAttached =
+        !attachedGroups.length ||
+        attachedGroups.some((g) =>
+          g.members.some(
+            (m) =>
+              m.hostId === s.hostId &&
+              (m.cwd.replace(/[\\/]+$/, '').toLowerCase() === (s.worktreePath || s.cwd).replace(/[\\/]+$/, '').toLowerCase()),
+          ),
+        );
+      if (!inAttached) continue;
+      add({
+        hostId: s.hostId,
+        harness: s.harness as AssistantKind,
+        cwd: s.worktreePath || s.cwd,
+        externalSessionId: s.externalSessionId,
+        title: s.title,
+      });
+    }
+    return Array.from(map.values()).slice(0, 10);
+  }, [groups, attachedProjectIds, discoveredNative, sessions]);
+
+  const refreshAttachedSessions = async () => {
+    if (!api || loadingNative) return;
+    setLoadingNative(true);
+    try {
+      const found: ReferencedSessionRef[] = [];
+      const targetGroups = groups.filter((g) => attachedProjectIds.includes(g.id));
+      for (const g of targetGroups) {
+        for (const m of g.members) {
+          const h = hosts.find((x) => x.hostId === m.hostId && x.online);
+          if (!h) continue;
+          const nativeAgents = h.harnesses.filter(
+            (hr) => hr.available && hr.acp && ['codex', 'gemini', 'deepseek', 'antigravity'].includes(hr.kind),
+          );
+          for (const hr of nativeAgents) {
+            try {
+              const res = await api.native({
+                action: 'list',
+                hostId: h.hostId,
+                harness: hr.kind as AssistantKind,
+                cwd: m.cwd,
+              });
+              for (const entry of (res.entries ?? []).slice(0, 5)) {
+                found.push({
+                  hostId: h.hostId,
+                  harness: hr.kind as AssistantKind,
+                  cwd: entry.cwd || m.cwd,
+                  externalSessionId: entry.externalSessionId,
+                  title: entry.title,
+                });
+              }
+            } catch {
+              // Skip unavailable harness discovery gracefully.
+            }
+          }
+        }
+      }
+      setDiscoveredNative(found);
+    } finally {
+      setLoadingNative(false);
+    }
+  };
+
+  const toggleReferencedSession = (ref: ReferencedSessionRef) => {
+    setReferencedSessions((prev) => {
+      const exists = prev.some(
+        (x) => x.hostId === ref.hostId && x.harness === ref.harness && x.externalSessionId === ref.externalSessionId,
+      );
+      if (exists) {
+        return prev.filter(
+          (x) => !(x.hostId === ref.hostId && x.harness === ref.harness && x.externalSessionId === ref.externalSessionId),
+        );
+      }
+      return [...prev.slice(-5), ref];
+    });
+  };
+
+  const toggleContinueSession = (ref: ReferencedSessionRef) => {
+    setContinueSession((prev) =>
+      prev &&
+      prev.hostId === ref.hostId &&
+      prev.harness === ref.harness &&
+      prev.externalSessionId === ref.externalSessionId
+        ? null
+        : ref,
+    );
+  };
 
   useEffect(() => {
     if (!activeProjectMounted.current) {
@@ -1246,6 +1350,8 @@ export function AssistantView({
           cwd: project,
           ...(activeGroupId ? { projectGroupId: activeGroupId } : {}),
           ...(activeAttachedIds ? { attachedProjectIds: activeAttachedIds } : {}),
+          ...(referencedSessions.length ? { referencedSessions } : {}),
+          ...(continueSession ? { continueSession } : {}),
           model: model || undefined,
           thinking: thinking || undefined,
           requestId: newRequestId(),
@@ -1349,17 +1455,21 @@ export function AssistantView({
       <section className="chat">
         <header className="pane-title">
           <h1>{navigation.assistant.label}</h1>
-          <div className="session-tabs" style={{ marginRight: 8 }}>
+          <div className="session-tabs assistant-pane-tabs">
             <button type="button" aria-pressed={activePanel === 'chat'} onClick={() => setActivePanel('chat')}>
               对话
             </button>
             <button type="button" aria-pressed={activePanel === 'plans'} onClick={() => setActivePanel('plans')}>
-              <Layers size={14} style={{ verticalAlign: -2, marginRight: 4 }} />
-              并行计划 {plans.length > 0 ? `(${plans.length})` : ''}
+              <Layers size={14} className="tab-icon" aria-hidden="true" />
+              <span className="tab-full">并行计划</span>
+              <span className="tab-short">计划</span>
+              {plans.length > 0 ? ` (${plans.length})` : ''}
             </button>
             <button type="button" aria-pressed={activePanel === 'experiments'} onClick={() => setActivePanel('experiments')}>
-              <BarChart2 size={14} style={{ verticalAlign: -2, marginRight: 4 }} />
-              双学习率实验 {experiments.length > 0 ? `(${experiments.length})` : ''}
+              <BarChart2 size={14} className="tab-icon" aria-hidden="true" />
+              <span className="tab-full">双学习率实验</span>
+              <span className="tab-short">实验</span>
+              {experiments.length > 0 ? ` (${experiments.length})` : ''}
             </button>
           </div>
           {onOpenMemory && (
@@ -1379,20 +1489,22 @@ export function AssistantView({
               )}
             </button>
           )}
-          <button className="btn new-thread" onClick={() => {
+          <button className="btn new-thread" aria-label="新对话" title="新对话" onClick={() => {
             onNew();
             setActivePanel('chat');
             setDraft('');
             setMode('auto');
             setCwd('');
             setAttachedProjectIds(activeProjectId ? [activeProjectId] : []);
+            setReferencedSessions([]);
+            setContinueSession(null);
             setCustomPathOpen(false);
             setError('');
             setEditingJobId(null);
             retry.current = null;
             input.current?.focus();
           }}>
-            新对话<Plus size={17} />
+            <span className="new-thread-label">新对话</span><Plus size={17} />
           </button>
           <button className="icon-button compact-only" aria-label="打开任务详情" onClick={() => setShowInspector(true)}>
             <PanelRight size={18} />
@@ -1981,7 +2093,7 @@ export function AssistantView({
 
             <div className="composer-area">
               {(warning || error) && <p className="error-banner" role="alert">{warning || error}</p>}
-              <form className="chat-composer" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+              <form ref={composerRef} className="chat-composer" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
                 <textarea
                   ref={input}
                   aria-label="输入任务或继续提问"
@@ -1998,209 +2110,320 @@ export function AssistantView({
                   disabled={submitting}
                   placeholder={busy ? '等待当前任务完成…' : '输入任务或继续提问…'}
                 />
-                {(groups.length > 0 || mode === 'native' || attachedProjectIds.length > 0) && (() => {
+                {(() => {
+                  const hasAttachBar = groups.length > 0 || mode === 'native' || attachedProjectIds.length > 0;
                   const attachedNames = attachedProjectIds
                     .map((gid) => groups.find((x) => x.id === gid)?.name)
                     .filter(Boolean);
-                  return (
-                  <div className={'composer-attach-bar' + (attachCompact ? ' is-compact' : '')} ref={attachMenuRef}>
-                    <div className="attach-chips-row">
-                      {!attachCompact && attachedProjectIds.map((gid) => {
-                        const g = groups.find((x) => x.id === gid);
-                        if (!g) return null;
-                        const gAccess = g.accessMode ?? 'approval_required';
-                        const tooltip =
-                          `${g.name}（${accessModeShort[gAccess]}）\n` +
-                          g.members
-                            .map((m) => {
-                              const hName = hosts.find((h) => h.hostId === m.hostId)?.name ?? m.hostId;
-                              return `${hName}: ${m.cwd}`;
-                            })
-                            .join('\n');
-                        return (
-                          <span key={gid} className="attach-chip" title={tooltip}>
-                            <button
-                              type="button"
-                              className="attach-chip-main"
-                              onClick={() => onOpenWorkspaces?.({ editId: gid })}
-                            >
-                              <Folder size={12} aria-hidden="true" />
-                              <span>{g.name}</span>
-                              <span className={'ws-perm-mini ' + gAccess}>
-                                {accessModeShort[gAccess]}
-                              </span>
-                            </button>
-                            <button
-                              type="button"
-                              className="attach-chip-remove"
-                              aria-label={`移除项目 ${g.name}`}
-                              onClick={() => toggleAttachedProject(gid)}
-                            >
-                              <X size={12} />
-                            </button>
-                          </span>
-                        );
-                      })}
-                      {attachCompact ? (
-                        <button
-                          type="button"
-                          className={
-                            'attach-trigger attach-trigger-compact' +
-                            (attachMenuOpen ? ' is-open' : '') +
-                            (attachedProjectIds.length > 0 ? ' has-attached' : '')
-                          }
-                          aria-haspopup="dialog"
-                          aria-expanded={attachMenuOpen}
-                          aria-label={
-                            attachedProjectIds.length > 0
-                              ? `已引入 ${attachedProjectIds.length} 个项目，点击管理`
-                              : '引入项目'
-                          }
-                          title={
-                            attachedProjectIds.length > 0
-                              ? `已引入 ${attachedProjectIds.length} 个项目：${attachedNames.join('、')}`
-                              : '引入项目到当前会话'
-                          }
-                          disabled={submitting}
-                          onClick={() => {
-                            setModelMenuOpen(false);
-                            setModeMenuOpen(false);
-                            setAttachMenuOpen((v) => !v);
-                          }}
-                        >
+                  const sessionBadgeCount =
+                    referencedSessions.length + (continueSession ? 1 : 0);
+                  const attachPopoverNode = attachMenuOpen ? (
+                    <div className="attach-popover" role="dialog" aria-label="引入项目到当前会话">
+                      <div className="mtp-head">
+                        <span className="mtp-title">
                           <Folder size={14} aria-hidden="true" />
-                          {attachedProjectIds.length > 0 && (
-                            <span className="attach-compact-count">{attachedProjectIds.length}</span>
-                          )}
-                        </button>
-                      ) : (
+                          <strong>引入项目与会话</strong>
+                        </span>
+                        <span className="mtp-meta">已引入 {attachedProjectIds.length} 个项目</span>
                         <button
                           type="button"
-                          className={'attach-trigger' + (attachMenuOpen ? ' is-open' : '')}
-                          aria-haspopup="dialog"
-                          aria-expanded={attachMenuOpen}
-                          aria-label="引入项目"
-                          disabled={submitting}
-                          onClick={() => {
-                            setModelMenuOpen(false);
-                            setModeMenuOpen(false);
-                            setAttachMenuOpen((v) => !v);
-                          }}
+                          className="icon-button mtp-close"
+                          aria-label="关闭引入项目面板"
+                          onClick={() => setAttachMenuOpen(false)}
                         >
-                          <Plus size={13} aria-hidden="true" />
-                          <span>引入项目</span>
+                          <X size={14} />
                         </button>
-                      )}
-                      {mode === 'native' && (
-                        <button
-                          type="button"
-                          className={'attach-trigger' + (customPathOpen ? ' is-open' : '')}
-                          onClick={() => setCustomPathOpen((v) => !v)}
-                        >
-                          <Folder size={12} aria-hidden="true" />
-                          <span>{customPathOpen ? '收起路径' : '手动路径'}</span>
-                        </button>
-                      )}
-                    </div>
-
-                    {attachMenuOpen && (
-                      <div className="attach-popover" role="dialog" aria-label="引入项目到当前会话">
-                        <div className="mtp-head">
-                          <span className="mtp-title">
-                            <Folder size={14} aria-hidden="true" />
-                            <strong>引入项目到当前会话</strong>
-                          </span>
-                          <span className="mtp-meta">已引入 {attachedProjectIds.length} 个</span>
-                          <button
-                            type="button"
-                            className="icon-button mtp-close"
-                            aria-label="关闭引入项目面板"
-                            onClick={() => setAttachMenuOpen(false)}
-                          >
-                            <X size={14} />
-                          </button>
-                        </div>
-                        <div className="attach-list" role="listbox" aria-multiselectable="true">
-                          {groups.length === 0 ? (
-                            <p className="mtp-thinking-note" style={{ padding: '8px 10px' }}>
-                              还没有项目，点击下方按钮新建后即可引入。
-                            </p>
-                          ) : (
-                            groups.map((g) => {
-                              const checked = attachedProjectIds.includes(g.id);
-                              const gAccess = g.accessMode ?? 'approval_required';
-                              return (
-                                <div key={g.id} className="attach-option-row">
+                      </div>
+                      <div className="attach-list" role="listbox" aria-multiselectable="true">
+                        {groups.length === 0 ? (
+                          <p className="mtp-thinking-note" style={{ padding: '8px 10px' }}>
+                            还没有项目，点击下方按钮新建后即可引入。
+                          </p>
+                        ) : (
+                          groups.map((g) => {
+                            const checked = attachedProjectIds.includes(g.id);
+                            const gAccess = g.accessMode ?? 'approval_required';
+                            return (
+                              <div key={g.id} className="attach-option-row">
+                                <button
+                                  type="button"
+                                  role="option"
+                                  aria-selected={checked}
+                                  className={'attach-option' + (checked ? ' active' : '')}
+                                  onClick={() => toggleAttachedProject(g.id)}
+                                >
+                                  <span className={'attach-check-box' + (checked ? ' checked' : '')} aria-hidden="true">
+                                    {checked && <Check size={12} />}
+                                  </span>
+                                  <span className="attach-option-copy">
+                                    <strong>{g.name}</strong>
+                                    <small>
+                                      {g.members.length} 端 · {accessModeShort[gAccess]}
+                                      {g.note ? ` · ${g.note}` : ''}
+                                    </small>
+                                  </span>
+                                </button>
+                                {onOpenWorkspaces && (
                                   <button
                                     type="button"
-                                    role="option"
-                                    aria-selected={checked}
-                                    className={'attach-option' + (checked ? ' active' : '')}
-                                    onClick={() => toggleAttachedProject(g.id)}
+                                    className="icon-button attach-option-edit"
+                                    aria-label={`编辑项目 ${g.name}`}
+                                    title="编辑目录与权限"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setAttachMenuOpen(false);
+                                      onOpenWorkspaces({ editId: g.id });
+                                    }}
                                   >
-                                    <span className={'attach-check-box' + (checked ? ' checked' : '')} aria-hidden="true">
-                                      {checked && <Check size={12} />}
-                                    </span>
-                                    <span className="attach-option-copy">
-                                      <strong>{g.name}</strong>
-                                      <small>
-                                        {g.members.length} 端 · {accessModeShort[gAccess]}
-                                        {g.note ? ` · ${g.note}` : ''}
-                                      </small>
-                                    </span>
+                                    <Pencil size={12} />
                                   </button>
-                                  {onOpenWorkspaces && (
-                                    <button
-                                      type="button"
-                                      className="icon-button attach-option-edit"
-                                      aria-label={`编辑项目 ${g.name}`}
-                                      title="编辑目录与权限"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setAttachMenuOpen(false);
-                                        onOpenWorkspaces({ editId: g.id });
-                                      }}
-                                    >
-                                      <Pencil size={12} />
-                                    </button>
-                                  )}
-                                </div>
-                              );
-                            })
-                          )}
-                        </div>
-                        {onOpenWorkspaces && (
-                          <div className="attach-popover-foot">
-                            <button
-                              type="button"
-                              className="btn ws-small-btn"
-                              style={{ width: '100%', justifyContent: 'center' }}
-                              onClick={() => {
-                                setAttachMenuOpen(false);
-                                onOpenWorkspaces({ create: groups.length === 0 });
-                              }}
-                            >
-                              {groups.length === 0 ? '新建第一个项目' : '新建 / 管理项目'}
-                            </button>
-                          </div>
+                                )}
+                              </div>
+                            );
+                          })
                         )}
                       </div>
-                    )}
+                      {api && attachedProjectIds.length > 0 && (
+                        <div className="attach-sessions-section">
+                          <div className="attach-sessions-head">
+                            <strong>引用 / 接续已有会话</strong>
+                            <button
+                              type="button"
+                              className="turn-action-btn"
+                              disabled={loadingNative}
+                              onClick={() => void refreshAttachedSessions()}
+                            >
+                              <RefreshCw size={11} className={loadingNative ? 'spin' : ''} />
+                              <span>{loadingNative ? '刷新中' : '刷新远端会话'}</span>
+                            </button>
+                          </div>
+                          {candidateSessions.length === 0 ? (
+                            <p className="muted" style={{ fontSize: 11, margin: '4px 6px' }}>
+                              点击「刷新远端会话」获取所选项目在各设备的已有 Codex/Antigravity 会话。
+                            </p>
+                          ) : (
+                            <div className="attach-session-list">
+                              {candidateSessions.map((ref) => {
+                                const isRef = referencedSessions.some(
+                                  (x) =>
+                                    x.hostId === ref.hostId &&
+                                    x.harness === ref.harness &&
+                                    x.externalSessionId === ref.externalSessionId,
+                                );
+                                const isCont =
+                                  continueSession?.hostId === ref.hostId &&
+                                  continueSession?.harness === ref.harness &&
+                                  continueSession?.externalSessionId === ref.externalSessionId;
+                                const hName = hosts.find((h) => h.hostId === ref.hostId)?.name ?? ref.hostId;
+                                return (
+                                  <div
+                                    key={`${ref.hostId}:${ref.harness}:${ref.externalSessionId}`}
+                                    className="attach-session-item"
+                                  >
+                                    <div className="attach-session-meta">
+                                      <strong title={ref.title || ref.externalSessionId}>
+                                        {ref.title || ref.externalSessionId.slice(0, 14)}
+                                      </strong>
+                                      <small>
+                                        {assistantNames[ref.harness]} ({hName}) · {ref.externalSessionId.slice(0, 8)}
+                                      </small>
+                                    </div>
+                                    <div className="attach-session-btns">
+                                      <button
+                                        type="button"
+                                        className={'attach-mini-toggle' + (isRef ? ' active' : '')}
+                                        onClick={() => toggleReferencedSession(ref)}
+                                        title="只读引用该会话上下文"
+                                      >
+                                        引用
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className={'attach-mini-toggle' + (isCont ? ' active-cont' : '')}
+                                        onClick={() => toggleContinueSession(ref)}
+                                        title="派工时直接接续该会话继续执行"
+                                      >
+                                        接续
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {onOpenWorkspaces && (
+                        <div className="attach-popover-foot">
+                          <button
+                            type="button"
+                            className="btn ws-small-btn"
+                            style={{ width: '100%', justifyContent: 'center' }}
+                            onClick={() => {
+                              setAttachMenuOpen(false);
+                              onOpenWorkspaces({ create: groups.length === 0 });
+                            }}
+                          >
+                            {groups.length === 0 ? '新建第一个项目' : '新建 / 管理项目'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ) : null;
 
-                    {mode === 'native' && customPathOpen && (
-                      <input
-                        className="ws-custom-input mono"
-                        aria-label="原生会话项目目录"
-                        value={cwd}
-                        disabled={submitting}
-                        placeholder="执行机上的项目绝对路径，留空使用已引入项目目录"
-                        onChange={(e) => setCwd(e.target.value)}
-                      />
-                    )}
-                  </div>
-                  );
-                })()}
-                <div className="composer-actions assistant-controls">
+                  return (
+                    <>
+                      {hasAttachBar && !attachCompact && (
+                        <div className="composer-attach-bar" ref={attachMenuRef}>
+                          <div className="attach-chips-row">
+                            {attachedProjectIds.map((gid) => {
+                              const g = groups.find((x) => x.id === gid);
+                              if (!g) return null;
+                              const gAccess = g.accessMode ?? 'approval_required';
+                              const tooltip =
+                                `${g.name}（${accessModeShort[gAccess]}）\n` +
+                                g.members
+                                  .map((m) => {
+                                    const hName = hosts.find((h) => h.hostId === m.hostId)?.name ?? m.hostId;
+                                    return `${hName}: ${m.cwd}`;
+                                  })
+                                  .join('\n');
+                              return (
+                                <span key={gid} className="attach-chip" title={tooltip}>
+                                  <button
+                                    type="button"
+                                    className="attach-chip-main"
+                                    onClick={() => onOpenWorkspaces?.({ editId: gid })}
+                                  >
+                                    <Folder size={12} aria-hidden="true" />
+                                    <span>{g.name}</span>
+                                    <span className={'ws-perm-mini ' + gAccess}>
+                                      {accessModeShort[gAccess]}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="attach-chip-remove"
+                                    aria-label={`移除项目 ${g.name}`}
+                                    onClick={() => toggleAttachedProject(gid)}
+                                  >
+                                    <X size={12} />
+                                  </button>
+                                </span>
+                              );
+                            })}
+                            {continueSession && (
+                              <span className="attach-chip attach-chip-session" title={`接续会话 ${continueSession.externalSessionId}`}>
+                                <span className="attach-chip-main">
+                                  <GitBranch size={12} aria-hidden="true" />
+                                  <span>接续 {continueSession.externalSessionId.slice(0, 8)}</span>
+                                </span>
+                                <button
+                                  type="button"
+                                  className="attach-chip-remove"
+                                  aria-label="取消接续会话"
+                                  onClick={() => setContinueSession(null)}
+                                >
+                                  <X size={12} />
+                                </button>
+                              </span>
+                            )}
+                            {referencedSessions.length > 0 && (
+                              <span className="attach-chip attach-chip-session" title="已只读引用历史会话">
+                                <span className="attach-chip-main">
+                                  <BookMarked size={12} aria-hidden="true" />
+                                  <span>引用 {referencedSessions.length} 个会话</span>
+                                </span>
+                                <button
+                                  type="button"
+                                  className="attach-chip-remove"
+                                  aria-label="清空引用会话"
+                                  onClick={() => setReferencedSessions([])}
+                                >
+                                  <X size={12} />
+                                </button>
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              className={'attach-trigger' + (attachMenuOpen ? ' is-open' : '')}
+                              aria-haspopup="dialog"
+                              aria-expanded={attachMenuOpen}
+                              aria-label="引入项目"
+                              disabled={submitting}
+                              onClick={() => {
+                                setModelMenuOpen(false);
+                                setModeMenuOpen(false);
+                                setAttachMenuOpen((v) => !v);
+                              }}
+                            >
+                              <Plus size={13} aria-hidden="true" />
+                              <span>引入项目</span>
+                            </button>
+                            {mode === 'native' && (
+                              <button
+                                type="button"
+                                className={'attach-trigger' + (customPathOpen ? ' is-open' : '')}
+                                onClick={() => setCustomPathOpen((v) => !v)}
+                              >
+                                <Folder size={12} aria-hidden="true" />
+                                <span>{customPathOpen ? '收起路径' : '手动路径'}</span>
+                              </button>
+                            )}
+                          </div>
+                          {attachPopoverNode}
+                          {mode === 'native' && customPathOpen && (
+                            <input
+                              className="ws-custom-input mono"
+                              aria-label="原生会话项目目录"
+                              value={cwd}
+                              disabled={submitting}
+                              placeholder="执行机上的项目绝对路径，留空使用已引入项目目录"
+                              onChange={(e) => setCwd(e.target.value)}
+                            />
+                          )}
+                        </div>
+                      )}
+                      <div className="composer-actions assistant-controls">
+                        {hasAttachBar && attachCompact && (
+                          <div className="attach-inline-wrap" ref={attachMenuRef}>
+                            <button
+                              type="button"
+                              className={
+                                'attach-trigger attach-trigger-compact' +
+                                (attachMenuOpen ? ' is-open' : '') +
+                                (attachedProjectIds.length > 0 || sessionBadgeCount > 0 ? ' has-attached' : '')
+                              }
+                              aria-haspopup="dialog"
+                              aria-expanded={attachMenuOpen}
+                              aria-label={
+                                attachedProjectIds.length > 0
+                                  ? `已引入 ${attachedProjectIds.length} 个项目，点击管理`
+                                  : '引入项目'
+                              }
+                              title={
+                                attachedProjectIds.length > 0
+                                  ? `已引入 ${attachedProjectIds.length} 个项目：${attachedNames.join('、')}` +
+                                    (sessionBadgeCount ? `（另含 ${sessionBadgeCount} 个会话引用/接续）` : '')
+                                  : '引入项目到当前会话'
+                              }
+                              disabled={submitting}
+                              onClick={() => {
+                                setModelMenuOpen(false);
+                                setModeMenuOpen(false);
+                                setAttachMenuOpen((v) => !v);
+                              }}
+                            >
+                              <Folder size={14} aria-hidden="true" />
+                              {(attachedProjectIds.length > 0 || sessionBadgeCount > 0) && (
+                                <span className="attach-compact-count">
+                                  {attachedProjectIds.length}
+                                </span>
+                              )}
+                            </button>
+                            {attachPopoverNode}
+                          </div>
+                        )}
                   {(() => {
                     const hubSuffix = hub?.name ? ` (${hub.name})` : '';
                     return (
@@ -2518,6 +2741,9 @@ export function AssistantView({
                     {submitting ? <LoaderCircle className="spin" size={18} /> : <ArrowUp size={21} />}
                   </button>
                 </div>
+                    </>
+                  );
+                })()}
               </form>
             </div>
           </>

@@ -21,6 +21,7 @@ import type {
   PatchApplyResult,
   PatchPreviewRequest,
   PatchTransferRequest,
+  ReferencedSessionRef,
   ResolveApprovalInput,
   RpcAction,
   SendMailboxInput,
@@ -36,6 +37,7 @@ import { AdapterRegistry } from './adapters/registry.js';
 import { supportsNative } from './adapters/nativeAgent.js';
 import {
   bootstrapProxyEnvironment,
+  checkOutboundNetwork,
   describeProxyEnv,
   parseDaemonConfig,
   type DaemonConfig,
@@ -49,7 +51,7 @@ import { CapabilityRegistry, probeLocalCapabilities } from './runtime/capabiliti
 import { ExperimentCoordinator, ExperimentRunner, type StartExperimentPayload } from './runtime/experiments.js';
 import { JobCoordinator, RejectedDispatch } from './runtime/jobCoordinator.js';
 import { JobRunner, localHardware } from './runtime/jobRunner.js';
-import type { planAssistant } from './runtime/assistant.js';
+import type { planAssistant, ReferencedSessionContext } from './runtime/assistant.js';
 import { formatEndpoint, MailboxRouter } from './runtime/mailboxRouter.js';
 import { ObservationManager, observationTargetKey } from './runtime/observer.js';
 import { CollabOrchestrator } from './runtime/orchestrator.js';
@@ -296,10 +298,47 @@ export async function createDaemon(
   const listHosts = () => store.listHosts().map(host => ({
     ...host, online: host.hostId === config.hostId || Boolean(wsHub?.hasSpoke(host.hostId)),
   }));
+  const readNativeSessionContext = async (
+    refs: ReferencedSessionRef[],
+  ): Promise<ReferencedSessionContext[]> => {
+    const out: ReferencedSessionContext[] = [];
+    const hosts = listHosts();
+    for (const ref of refs.slice(0, 4)) {
+      const host = hosts.find((h) => h.hostId === ref.hostId);
+      if (!host?.online) continue;
+      try {
+        const res = await dispatchNative({
+          hostId: ref.hostId,
+          harness: ref.harness,
+          cwd: ref.cwd,
+          action: 'observe_read',
+          externalSessionId: ref.externalSessionId,
+        });
+        const msgs = (res.messages ?? [])
+          .slice(-10)
+          .map((m) => ({ role: String(m.role), text: String(m.text ?? '').slice(0, 500) }));
+        if (msgs.length > 0) {
+          out.push({
+            hostId: ref.hostId,
+            hostName: host.name,
+            harness: ref.harness,
+            cwd: ref.cwd,
+            externalSessionId: ref.externalSessionId,
+            ...(ref.title ? { title: ref.title } : {}),
+            messages: msgs,
+          });
+        }
+      } catch {
+        // Ignore unavailable/offline reference sessions without blocking planning.
+      }
+    }
+    return out;
+  };
   const coordinator = new JobCoordinator({
     store,
     plan: planner,
     resolveAntigravityContext: (goal, history) => antigravity.readAuthorizedContextForAssistant(goal, history),
+    readNativeSessionContext,
     hubHostId: config.hostId,
     approvals: approvalGate,
     hosts: listHosts,
@@ -688,6 +727,9 @@ export async function createDaemon(
       throw new Error(`Approval not found: ${input.approvalId}`);
     }
     if (approvalGate.hasPending(input.approvalId) || existing.address.hostId === config.hostId) {
+      if (input.approveScope === 'session_readonly' && input.decision !== 'deny') {
+        sessionManager.grantSessionReadOnly(existing.sessionId);
+      }
       return approvalGate.resolve(input);
     }
     if (wsHub && wsHub.hasSpoke(existing.address.hostId)) {
@@ -1057,6 +1099,13 @@ export async function createDaemon(
         if (Array.isArray(caps)) capabilityRegistry.recordHostCapabilities(hostId, caps);
         return caps;
       },
+      checkHostNetwork: async (hostId) => {
+        if (!hostId || hostId === config.hostId) {
+          return checkOutboundNetwork(process.env);
+        }
+        requireV2Spoke(hostId);
+        return wsHub!.invokeSpokeRpc(hostId, { action: 'check_network' }, 15_000);
+      },
       getOrcaStatus: () => ({
         enabled: features.orcaReadOnly,
         connection: orcaClient.getConnection(),
@@ -1348,8 +1397,13 @@ export async function createDaemon(
             return sessionManager.sendPrompt(action.payload.sessionId, action.payload.prompt, action.payload.requestId, action.payload.leaseToken);
           case 'abort_session':
             return sessionManager.abortSession(action.payload.sessionId);
-          case 'resolve_approval':
+          case 'resolve_approval': {
+            const existing = store.getApproval(action.payload.approvalId);
+            if (existing && action.payload.approveScope === 'session_readonly' && action.payload.decision !== 'deny') {
+              sessionManager.grantSessionReadOnly(existing.sessionId);
+            }
             return approvalGate.resolve(action.payload);
+          }
           case 'patch_preview': {
             const p = action.payload as PatchPreviewRequest & { action?: 'inspect' | 'has_commit' | 'merge_base' | 'preview_local'; commit?: string; otherCommit?: string; baseCommit?: string };
             return patchTransfer.handleLocalAction(p.sourceCwd, p.action ?? 'preview_local', {
@@ -1375,6 +1429,8 @@ export async function createDaemon(
             const host = await buildLocalHostInfo();
             return host.capabilities ?? [];
           }
+          case 'check_network':
+            return checkOutboundNetwork(process.env);
           default:
             throw new Error(`Unsupported spoke RPC action: ${(action as { action: string }).action}`);
         }

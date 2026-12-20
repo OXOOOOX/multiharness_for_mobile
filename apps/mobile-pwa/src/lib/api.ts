@@ -427,6 +427,7 @@ export class MultiHarnessApi {
         method: 'POST',
         body: JSON.stringify({
           decision: input.decision,
+          ...(input.approveScope ? { approveScope: input.approveScope } : {}),
           note: input.note,
           resolvedBy: input.resolvedBy ?? 'web-console',
         }),
@@ -478,6 +479,18 @@ export class MultiHarnessApi {
       `/api/capabilities${qs}`,
     );
     return Array.isArray(res) ? res : (res.capabilities ?? []);
+  }
+
+  async checkHostNetwork(hostId?: string): Promise<{
+    ok: boolean;
+    proxySummary: string;
+    checkedAt: string;
+    targets: Array<{ name: string; ok: boolean; status?: number; latencyMs: number; error?: string }>;
+  }> {
+    return this.request('/api/hosts/check-network', {
+      method: 'POST',
+      body: JSON.stringify({ hostId }),
+    });
   }
 
   async probeCapabilities(hostId?: string): Promise<SourceCapabilityProfile[]> {

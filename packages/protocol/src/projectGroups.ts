@@ -1,6 +1,6 @@
 import type { SessionSummary } from './harness.js';
 
-export type ProjectAccessMode = 'readonly' | 'approval_required' | 'workspace_write';
+export type ProjectAccessMode = 'readonly' | 'approval_required' | 'workspace_write' | 'native_default';
 
 /** An explicit link between directories. It never grants filesystem access. */
 export interface ProjectDirectory {

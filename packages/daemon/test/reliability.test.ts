@@ -13,8 +13,16 @@ import {
   sanitizeProxySummary,
 } from '../src/config.js';
 import { acquireDataDirLock } from '../src/index.js';
+import { ApprovalGate } from '../src/runtime/approvalGate.js';
+import { parseAssistantPlan } from '../src/runtime/assistant.js';
+import { JobCoordinator } from '../src/runtime/jobCoordinator.js';
 import { detectFatalAgentOutputError } from '../src/runtime/jobRunner.js';
 import { deduplicateRestartedReport } from '../src/runtime/nativeSessions.js';
+import {
+  isCatastrophicCommand,
+  isSafeReadOnlyCommand,
+  isWithinWorkspaceCommand,
+} from '../src/runtime/sessionManager.js';
 import { SqliteStore } from '../src/store/sqliteStore.js';
 
 function makeSpoke(overrides: Partial<HostInfo>): HostInfo {
@@ -303,4 +311,181 @@ test('proxy parsers, sanitizer, mergeNoProxy, and bootstrapProxyEnvironment work
   assert.match(env.NO_PROXY ?? '', /\b10\.0\.0\.43\b/);
   assert.match(env.NO_PROXY ?? '', /\b127\.0\.0\.1\b/);
   assert.match(env.NO_PROXY ?? '', /\bcorp\.internal\b/);
+});
+
+test('permission policy helpers classify read-only, workspace-scoped, and catastrophic commands', () => {
+  // Safe read-only commands
+  assert.equal(
+    isSafeReadOnlyCommand(
+      'Read docs',
+      JSON.stringify({
+        command: "Get-Content -LiteralPath '使用说明.md' -Encoding UTF8; Select-String -Path 'a.py' -Pattern 'foo'",
+        cwd: 'C:\\work\\chat',
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    isSafeReadOnlyCommand(
+      'SQLite ro',
+      JSON.stringify({ command: "sqlite3 file.db 'select 1' 2>&1", cwd: 'C:\\work\\chat' }),
+    ),
+    true,
+  );
+  // Reject mutations, redirects, downloads, diffs
+  assert.equal(
+    isSafeReadOnlyCommand('Write', JSON.stringify({ command: 'echo hi > out.txt', cwd: 'C:\\work\\chat' })),
+    false,
+  );
+  assert.equal(
+    isSafeReadOnlyCommand('Del', JSON.stringify({ command: 'Remove-Item foo.txt', cwd: 'C:\\work\\chat' })),
+    false,
+  );
+  assert.equal(
+    isSafeReadOnlyCommand('Diff', 'Get-Content a.md', '--- a\n+++ b\n'),
+    false,
+  );
+  assert.equal(
+    isSafeReadOnlyCommand('Download', "python -c \"import urllib.request; urllib.request.urlopen('https://example.com')\""),
+    false,
+  );
+
+  // Workspace boundary checks
+  assert.equal(
+    isWithinWorkspaceCommand(
+      JSON.stringify({ command: '.venv\\Scripts\\python.exe export.py', cwd: 'C:\\work\\chat' }),
+      'C:\\work\\chat',
+    ),
+    true,
+  );
+  assert.equal(
+    isWithinWorkspaceCommand(
+      JSON.stringify({ command: 'echo x > %TEMP%\\tmp.txt', cwd: 'C:\\work\\chat' }),
+      'C:\\work\\chat',
+    ),
+    false,
+  );
+  assert.equal(
+    isWithinWorkspaceCommand(
+      JSON.stringify({ command: 'ls', cwd: 'C:\\other' }),
+      'C:\\work\\chat',
+    ),
+    false,
+  );
+
+  // Catastrophic command guard
+  assert.equal(isCatastrophicCommand('rm -rf /'), true);
+  assert.equal(isCatastrophicCommand('format C: /y'), true);
+  assert.equal(isCatastrophicCommand('Get-ChildItem exports'), false);
+});
+
+test('parseAssistantPlan gates externalSessionId and JobCoordinator binds native_default + continueSession', async () => {
+  const { store, cleanup } = makeTempStore();
+  const host: HostInfo = {
+    hostId: 'ws-dev',
+    name: 'dev-node',
+    platform: 'win32',
+    arch: 'x64',
+    mode: 'hub',
+    online: true,
+    addresses: ['10.0.0.2'],
+    nativeCwd: 'C:\\work\\chat',
+    harnesses: [
+      {
+        kind: 'codex',
+        displayName: 'Codex CLI',
+        available: true,
+        acp: true,
+        capabilities: {
+          streamingJson: true,
+          resumeSession: true,
+          worktreeSupport: false,
+          interactiveApproval: true,
+        },
+      },
+    ],
+    lastSeenAt: '2026-12-20T10:00:00.000Z',
+  };
+
+  // Rejected when externalSessionId is not allowlisted
+  const rawPlan = JSON.stringify({
+    kind: 'agent',
+    mode: 'native',
+    hostId: 'ws-dev',
+    harness: 'codex',
+    prompt: 'continue',
+    message: 'continue session',
+    externalSessionId: 'ext_123',
+  });
+  assert.throws(() => parseAssistantPlan(rawPlan, [host], []));
+  const parsed = parseAssistantPlan(rawPlan, [host], [], new Set(['ext_123']));
+  assert.equal(parsed.kind, 'agent');
+  if (parsed.kind === 'agent') {
+    assert.equal(parsed.externalSessionId, 'ext_123');
+  }
+
+  // native_default saved & propagated, .venv exclude wording clarified
+  store.upsertHost(host);
+  const group = store.editProjectGroup({
+    action: 'save',
+    name: 'ChatSync',
+    accessMode: 'native_default',
+    members: [
+      {
+        hostId: 'ws-dev',
+        cwd: 'C:\\work\\chat',
+        excludePaths: ['.venv', '__pycache__'],
+      },
+    ],
+  }).saved!;
+  assert.equal(group.accessMode, 'native_default');
+
+  const coordinator = new JobCoordinator({
+    hubHostId: 'ws-dev',
+    store,
+    approvals: new ApprovalGate(store),
+    hosts: () => [host],
+    publish: () => {},
+    dispatch: async () => undefined,
+    plan: async (input) => ({
+      kind: 'agent',
+      mode: 'native',
+      hostId: 'ws-dev',
+      harness: 'codex',
+      prompt: input.goal,
+      message: 'run native',
+    }),
+  });
+  try {
+    const job = coordinator.submit({
+      requestId: 'nd_cont_1',
+      goal: 'refresh chat',
+      assistant: 'codex',
+      mode: 'native',
+      projectGroupId: group.id,
+      continueSession: {
+        hostId: 'ws-dev',
+        harness: 'codex',
+        cwd: 'C:\\work\\chat',
+        externalSessionId: 'ext_123',
+      },
+    });
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      if (store.getJob(job.id)?.status !== 'planning') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const planned = store.getJob(job.id);
+    assert.equal(planned?.status, 'awaiting_approval');
+    assert.equal(planned?.plan?.kind, 'agent');
+    if (planned?.plan?.kind === 'agent') {
+      assert.equal(planned.plan.accessMode, 'native_default');
+      assert.equal(planned.plan.externalSessionId, 'ext_123');
+      assert.match(planned.plan.prompt, /沿用原端客户端权限/);
+      assert.match(planned.plan.prompt, /不受限/);
+    }
+  } finally {
+    await coordinator.close();
+    cleanup();
+  }
 });

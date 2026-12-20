@@ -61,6 +61,8 @@ export interface HostInfo {
   jobs?: string[];
   nativeCwd?: string;
   connection?: 'direct' | 'tunnel';
+  lastConnectionChangeAt?: string;
+  lastConnectionChangeReason?: string;
   proxySummary?: string;
   harnessRemoteUrl?: string;
   harnessRemoteAgents?: HarnessRemoteAgentSummary[];

@@ -25,12 +25,14 @@ export const accessModeLabels: Record<ProjectAccessMode, string> = {
   readonly: '只读',
   approval_required: '改文件需审批',
   workspace_write: '工作区内可写',
+  native_default: '沿用原端权限',
 };
 
 export const accessModeShort: Record<ProjectAccessMode, string> = {
   readonly: '只读',
   approval_required: '需审批',
   workspace_write: '可写',
+  native_default: '原端',
 };
 
 interface WorkspaceManagerModalProps {
@@ -314,8 +316,9 @@ export function WorkspaceManagerModal({
                   onChange={(e) => setAccessMode(e.target.value as ProjectAccessMode)}
                 >
                   <option value="approval_required">改文件需审批（默认）</option>
-                  <option value="readonly">只读（禁止修改文件）</option>
+                  <option value="readonly">只读（纯只读命令自动放行）</option>
                   <option value="workspace_write">工作区内可写</option>
+                  <option value="native_default">沿用原端权限（信任项目）</option>
                 </select>
               </label>
               <label className="field" style={{ gridColumn: '1 / -1' }}>
@@ -448,7 +451,7 @@ export function WorkspaceManagerModal({
                         />
                       </label>
                       <label className="field ws-scope-field">
-                        <span>排除/禁访路径（相对路径，逗号分隔）</span>
+                        <span>排除遍历检索路径（不影响调用 .venv 等运行时）</span>
                         <input
                           className="input mono"
                           aria-label={`排除路径 ${i + 1}`}
@@ -483,6 +486,7 @@ export function WorkspaceManagerModal({
                           <option value="readonly">只读</option>
                           <option value="approval_required">改文件需审批</option>
                           <option value="workspace_write">工作区内可写</option>
+                          <option value="native_default">沿用原端权限</option>
                         </select>
                       </label>
                     </div>

@@ -34,6 +34,7 @@ export interface ApprovalRequest {
 export interface ResolveApprovalInput {
   approvalId: string;
   decision: ApprovalDecision;
+  approveScope?: 'once' | 'session_readonly';
   note?: string;
   resolvedBy?: string;
 }

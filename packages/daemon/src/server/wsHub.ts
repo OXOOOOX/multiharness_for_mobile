@@ -249,7 +249,26 @@ export class WsHub {
           const protocolVersion = typeof frame.protocolVersion === 'number'
             ? frame.protocolVersion
             : (frame.host.protocolVersion ?? 1);
-          const onlineHost = { ...connectedHost(frame.host), protocolVersion };
+          const prevHost = this.store.listHosts().find((h) => h.hostId === registeredHostId);
+          const connectedAt = new Date().toISOString();
+          const baseHost = connectedHost(frame.host);
+          let lastConnectionChangeAt = prevHost?.lastConnectionChangeAt;
+          let lastConnectionChangeReason = prevHost?.lastConnectionChangeReason;
+          if (prevHost?.connection && prevHost.connection !== baseHost.connection) {
+            lastConnectionChangeAt = connectedAt;
+            lastConnectionChangeReason =
+              prevHost.connection === 'tunnel' ? '已从端口映射切换为局域网直连' : '已从局域网直连切换为端口映射';
+          } else if (prevHost && !prevHost.online) {
+            lastConnectionChangeAt = connectedAt;
+            lastConnectionChangeReason =
+              baseHost.connection === 'tunnel' ? '通过端口映射重新上线' : '通过局域网直连重新上线';
+          }
+          const onlineHost: HostInfo = {
+            ...baseHost,
+            protocolVersion,
+            ...(lastConnectionChangeAt ? { lastConnectionChangeAt } : {}),
+            ...(lastConnectionChangeReason ? { lastConnectionChangeReason } : {}),
+          };
           this.spokes.get(registeredHostId)?.ws.terminate();
           this.spokes.set(registeredHostId, { ws, host: onlineHost, protocolVersion });
           this.store.upsertHost(onlineHost);

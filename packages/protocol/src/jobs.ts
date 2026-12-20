@@ -1,5 +1,15 @@
+import type { ProjectAccessMode } from './projectGroups.js';
+
 export type AssistantKind = 'codex' | 'gemini' | 'deepseek' | 'antigravity';
 export type AgentMode = 'auto' | 'native' | 'background';
+
+export interface ReferencedSessionRef {
+  hostId: string;
+  harness: AssistantKind;
+  cwd: string;
+  externalSessionId: string;
+  title?: string;
+}
 
 export type AssistantMemoryCategory = 'preference' | 'device' | 'workflow' | 'fact';
 
@@ -25,7 +35,8 @@ export type AssistantPlan =
   | { kind: 'reply'; message: string }
   | { kind: 'train-smoke'; hostId: string; message: string }
   | { kind: 'agent'; hostId: string; harness: AssistantKind; prompt: string; message: string;
-      mode?: 'native' | 'background'; cwd?: string; projectGroupId?: string };
+      mode?: 'native' | 'background'; cwd?: string; projectGroupId?: string;
+      externalSessionId?: string; accessMode?: ProjectAccessMode };
 
 export interface SubmitJobInput {
   requestId: string;
@@ -40,6 +51,8 @@ export interface SubmitJobInput {
   cwd?: string;
   projectGroupId?: string;
   attachedProjectIds?: string[];
+  referencedSessions?: ReferencedSessionRef[];
+  continueSession?: ReferencedSessionRef;
 }
 
 export interface ForkAssistantThreadInput {
@@ -56,6 +69,8 @@ export interface ForkAssistantThreadInput {
   cwd?: string;
   projectGroupId?: string;
   attachedProjectIds?: string[];
+  referencedSessions?: ReferencedSessionRef[];
+  continueSession?: ReferencedSessionRef;
   requestId?: string;
 }
 

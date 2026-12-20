@@ -106,6 +106,7 @@ export type DaemonAction = RpcAction
   | { action: 'cancel_experiment'; payload: { experimentId: string } }
   | { action: 'get_experiment'; payload: { experimentId: string } }
   | { action: 'observe_read'; payload: { target: ObservationTarget; cursorId?: string } }
+  | { action: 'check_network'; payload?: undefined }
   | { action: 'probe_capabilities'; payload?: undefined };
 
 export type HubToDaemonFrame =

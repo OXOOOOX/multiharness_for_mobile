@@ -822,6 +822,7 @@ function Workspace({
           capabilities={capabilities}
           features={features}
           onProbeCapabilities={handleProbeCapabilities}
+          onCheckNetwork={(hostId) => api.checkHostNetwork(hostId)}
           onClose={() => setDeviceId(null)}
           onSessions={() => {
             navigate('sessions');

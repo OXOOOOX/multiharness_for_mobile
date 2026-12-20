@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   AssistantKind, DetectedHarness, HostInfo, JobDispatch, NativeEntry, NativeRequest,
-  NativeResponse, NativeWriteLease, SessionSummary, SourceKind, WriteOwnership,
+  NativeResponse, NativeWriteLease, ProjectAccessMode, SessionSummary, SourceKind, WriteOwnership,
 } from '@multiharness/protocol';
 import type { AdapterTurnContext, AdapterTurnResult } from '../adapters/base.js';
 import {
@@ -17,7 +17,7 @@ import { probeLocalCapabilities } from './capabilities.js';
 interface LocalSessions {
   save: (session: SessionSummary) => void;
   running: (id: string) => boolean;
-  start: (id: string, prompt: string, approved: boolean) => Promise<void>;
+  start: (id: string, prompt: string, approved: boolean, accessMode?: ProjectAccessMode) => Promise<void>;
   abort: (id: string) => Promise<SessionSummary>;
 }
 function key(...values: unknown[]) {
@@ -384,7 +384,7 @@ export class NativeSessions {
     }
   }
 
-  private create(input: NativeRequest, cwd: string, approved = false) {
+  private create(input: NativeRequest, cwd: string, approved = false, accessMode?: ProjectAccessMode) {
     const prompt = input.prompt?.trim();
     if (!prompt || prompt.length > 64_000 || !input.requestId || !/^[\w-]{1,128}$/.test(input.requestId)) {
       throw new Error('请提供有效请求 ID 和任务内容。');
@@ -397,7 +397,7 @@ export class NativeSessions {
       return { session: existing, done: Promise.resolve() };
     }
     const session = this.register(input.harness, cwd, prompt, undefined, input.sourceJobId, id, input.accountScope, input.sourceKind);
-    const done = this.local.start(id, prompt, approved);
+    const done = this.local.start(id, prompt, approved, accessMode);
     return { session, done };
   }
 
@@ -549,11 +549,38 @@ export class NativeSessions {
       throw new Error('原生任务参数无效。');
     }
     signal.throwIfAborted();
-    this.harness(plan.harness, true);
-    const { session, done } = this.create({
-      action: 'create', hostId: plan.hostId, harness: plan.harness, cwd: plan.cwd,
-      requestId: id, prompt: plan.prompt, sourceJobId: id,
-    }, this.directory(plan.cwd), true);
+    const h = this.harness(plan.harness, true);
+    const cwd = this.directory(plan.cwd);
+    let session: SessionSummary;
+    let done: Promise<void>;
+    if (plan.externalSessionId) {
+      checkExternalId(plan.externalSessionId);
+      const existing = this.store.findNative(this.host.hostId, plan.harness, plan.externalSessionId);
+      session = existing ?? this.register(
+        plan.harness,
+        cwd,
+        plan.prompt.slice(0, 90),
+        plan.externalSessionId,
+        id,
+      );
+      if (this.local.running(session.sessionId)) {
+        throw new Error('目标原生会话正在运行其他任务，请等待完成后重试。');
+      }
+      if (!this.open.has(session.sessionId)) {
+        const managed = await this.acquire(session, h, signal);
+        if (!managed) throw new Error('目标原生会话正被其他客户端占用，无法接续。');
+        this.state(session.sessionId, 'managed', undefined, { ownership: 'platform' });
+      }
+      session = this.store.getSession(session.sessionId) ?? session;
+      done = this.local.start(session.sessionId, plan.prompt, true, plan.accessMode);
+    } else {
+      const created = this.create({
+        action: 'create', hostId: plan.hostId, harness: plan.harness, cwd: plan.cwd,
+        requestId: id, prompt: plan.prompt, sourceJobId: id,
+      }, cwd, true, plan.accessMode);
+      session = created.session;
+      done = created.done;
+    }
     const abort = () => { void this.local.abort(session.sessionId); };
     signal.addEventListener('abort', abort, { once: true });
     try {

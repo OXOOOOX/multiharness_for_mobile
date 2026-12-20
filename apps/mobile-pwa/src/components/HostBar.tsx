@@ -154,6 +154,12 @@ interface HostDetailProps {
   capabilities?: SourceCapabilityProfile[];
   features?: Record<string, boolean>;
   onProbeCapabilities?: (hostId: string) => Promise<void>;
+  onCheckNetwork?: (hostId: string) => Promise<{
+    ok: boolean;
+    proxySummary: string;
+    checkedAt: string;
+    targets: Array<{ name: string; ok: boolean; status?: number; latencyMs: number; error?: string }>;
+  }>;
   onSessions: () => void;
   onClose: () => void;
 }
@@ -164,11 +170,20 @@ export function HostDetail({
   capabilities,
   features,
   onProbeCapabilities,
+  onCheckNetwork,
   onSessions,
   onClose,
 }: HostDetailProps) {
   const [probing, setProbing] = useState(false);
   const [probeError, setProbeError] = useState('');
+  const [checkingNet, setCheckingNet] = useState(false);
+  const [netResult, setNetResult] = useState<{
+    ok: boolean;
+    proxySummary: string;
+    checkedAt: string;
+    targets: Array<{ name: string; ok: boolean; status?: number; latencyMs: number; error?: string }>;
+  } | null>(null);
+  const [netError, setNetError] = useState('');
   const hardware = host.hardware;
   const running = sessions.filter((s) => s.hostId === host.hostId && s.status === 'running');
   const profiles = capabilities?.length
@@ -185,6 +200,19 @@ export function HostDetail({
       setProbeError(err instanceof Error ? err.message : String(err));
     } finally {
       setProbing(false);
+    }
+  };
+
+  const handleCheckNetwork = async () => {
+    if (!onCheckNetwork || checkingNet) return;
+    setCheckingNet(true);
+    setNetError('');
+    try {
+      setNetResult(await onCheckNetwork(host.hostId));
+    } catch (err) {
+      setNetError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCheckingNet(false);
     }
   };
 
@@ -211,7 +239,48 @@ export function HostDetail({
             </>
           )}
           {host.addresses.length > 0 && <><dt>网络地址</dt><dd>{host.addresses.join('、')}</dd></>}
-          <dt>出网代理</dt><dd>{host.proxySummary || '直连'}</dd>
+          {host.lastConnectionChangeReason && (
+            <>
+              <dt>最近连接变化</dt>
+              <dd>
+                {host.lastConnectionChangeReason}
+                {host.lastConnectionChangeAt
+                  ? ` · ${new Date(host.lastConnectionChangeAt).toLocaleTimeString('zh-CN')}`
+                  : ''}
+              </dd>
+            </>
+          )}
+          <dt>出网代理</dt>
+          <dd>
+            <div className="row-gap" style={{ flexWrap: 'wrap' }}>
+              <span>{netResult?.proxySummary || host.proxySummary || '直连'}</span>
+              {onCheckNetwork && (
+                <button
+                  type="button"
+                  className="btn ws-small-btn"
+                  disabled={!host.online || checkingNet}
+                  onClick={() => void handleCheckNetwork()}
+                >
+                  <RefreshCw size={12} className={checkingNet ? 'spin' : ''} />
+                  <span>{checkingNet ? '检测中…' : '检测外网连通性'}</span>
+                </button>
+              )}
+            </div>
+            {netError && <div className="muted" style={{ color: 'var(--danger)', marginTop: 4 }}>{netError}</div>}
+            {netResult && (
+              <div className="row-gap" style={{ marginTop: 6, flexWrap: 'wrap' }}>
+                {netResult.targets.map((t) => (
+                  <span
+                    key={t.name}
+                    className={'badge ' + (t.ok ? 'ok' : 'warn')}
+                    title={t.error || (t.status ? `HTTP ${t.status}` : undefined)}
+                  >
+                    {t.name}: {t.ok ? `通 ${t.latencyMs}ms` : (t.error || '失败')}
+                  </span>
+                ))}
+              </div>
+            )}
+          </dd>
           {hardware && <>
             <dt>处理器</dt><dd>{hardware.cpu} · {hardware.cores} 核</dd>
             <dt>内存</dt><dd>{(hardware.memoryBytes / 1024 ** 3).toFixed(1)} GiB</dd>
