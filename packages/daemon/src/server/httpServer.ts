@@ -16,6 +16,7 @@ import type {
   SystemSnapshot,
   SubmitJobInput,
   AssistantJob,
+  EditAssistantMemoryInput,
   BotRequest, SuggestionRequest, EditSuggestion, NativeRequest, ProjectRequest, EditProjectGroup, BridgeSessionsRequest,
   OrcaBindingRequest,
   PatchPreviewRequest,
@@ -44,6 +45,7 @@ export interface HttpApiDeps {
   project: (input: ProjectRequest) => Promise<unknown>;
   bridgeSessions: (input: BridgeSessionsRequest) => Promise<unknown>;
   editProjectGroup: (input: EditProjectGroup) => unknown;
+  editAssistantMemory?: (input: EditAssistantMemoryInput) => unknown;
   native: (input: NativeRequest) => Promise<unknown>;
   createSession: (input: CreateSessionInput) => Promise<unknown>;
   sendPrompt: (sessionId: string, prompt: string, requestId?: string, leaseToken?: string) => Promise<unknown>;
@@ -471,6 +473,18 @@ export function createHttpServer(deps: HttpApiDeps): http.Server {
             default:
               sendJson(res, 200, await deps.native(await readJsonBody<NativeRequest>(req)), req, strictOrigin);
           }
+          return;
+        }
+        if (method === 'GET' && pathname === '/api/assistant-memory') {
+          sendJson(res, 200, { memory: deps.store.getAssistantMemory() }, req, strictOrigin);
+          return;
+        }
+        if (method === 'POST' && pathname === '/api/assistant-memory') {
+          const input = await readJsonBody<EditAssistantMemoryInput>(req);
+          const memory = deps.editAssistantMemory
+            ? deps.editAssistantMemory(input)
+            : deps.store.editAssistantMemory(input);
+          sendJson(res, 200, { memory }, req, strictOrigin);
           return;
         }
         if (method === 'POST' && pathname === '/api/jobs') {

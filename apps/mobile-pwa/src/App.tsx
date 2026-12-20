@@ -4,6 +4,7 @@ import type {
   AntigravityThreadState,
   ApprovalRequest,
   AssistantJob,
+  AssistantMemoryState,
   ClientInboundFrame,
   CollabTask,
   CollabWorkflowPresetInput,
@@ -37,6 +38,7 @@ import {
 import { HostBar, HostDetail, navigation, type TabKey } from './components/HostBar';
 import { AssistantView } from './components/AssistantView';
 import { ConnectModal } from './components/ConnectModal';
+import { AssistantMemoryModal } from './components/AssistantMemoryModal';
 import { WorkspaceManagerModal, accessModeShort } from './components/WorkspaceManagerModal';
 import { BotLinks } from './components/BotPanel';
 import { ProjectSessions } from './components/ProjectSessions';
@@ -101,6 +103,12 @@ function Workspace({
   const [orcaDraft, setOrcaDraft] = useState<OrcaDraft | null>(null);
   const [nativeLink, setNativeLink] = useState<NativeLink>();
   const [showConnectModal, setShowConnectModal] = useState(false);
+  const [showMemoryModal, setShowMemoryModal] = useState(false);
+  const [assistantMemory, setAssistantMemory] = useState<AssistantMemoryState>({
+    notes: '',
+    items: [],
+    updatedAt: '',
+  });
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [workspaceModal, setWorkspaceModal] = useState<{
     open: boolean;
@@ -161,6 +169,9 @@ function Workspace({
               : current,
           );
           setGroups(frame.snapshot.projectGroups ?? []);
+          if (frame.snapshot.assistantMemory) {
+            setAssistantMemory(frame.snapshot.assistantMemory);
+          }
           setBots(frame.snapshot.bots ?? []);
           setSaved(frame.snapshot.savedSuggestions ?? []);
           setHosts(frame.snapshot.hosts);
@@ -176,6 +187,9 @@ function Workspace({
           break;
         case 'project_groups':
           setGroups(frame.groups);
+          break;
+        case 'assistant_memory':
+          setAssistantMemory(frame.memory);
           break;
         case 'saved_suggestions':
           setSaved(frame.items);
@@ -314,18 +328,19 @@ function Workspace({
   }, [activeProjectId, groups]);
 
   useEffect(() => {
-    if (!deviceId && !showConnectModal && !workspaceModal.open && !showNav) return;
+    if (!deviceId && !showConnectModal && !showMemoryModal && !workspaceModal.open && !showNav) return;
     const close = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setDeviceId(null);
         setShowConnectModal(false);
+        setShowMemoryModal(false);
         setWorkspaceModal({ open: false });
         setShowNav(false);
       }
     };
     window.addEventListener('keydown', close);
     return () => window.removeEventListener('keydown', close);
-  }, [deviceId, showConnectModal, workspaceModal.open, showNav]);
+  }, [deviceId, showConnectModal, showMemoryModal, workspaceModal.open, showNav]);
 
   useEffect(() => {
     if (!activeSessionId) return;
@@ -463,22 +478,21 @@ function Workspace({
         {tab === 'sessions' ? (
           <div ref={setProjectRail} />
         ) : (() => {
-          const threadProjectOf = (turns: AssistantJob[]) => {
-            for (let i = turns.length - 1; i >= 0; i--) {
-              const j = turns[i];
-              if (j.projectGroupId) return j.projectGroupId;
-              if (j.plan?.kind === 'agent' && j.plan.projectGroupId) return j.plan.projectGroupId;
-            }
-            return undefined;
-          };
+          const threadMatchesProject = (turns: AssistantJob[], gid: string) =>
+            turns.some(
+              (j) =>
+                j.projectGroupId === gid ||
+                j.attachedProjectIds?.includes(gid) ||
+                (j.plan?.kind === 'agent' && j.plan.projectGroupId === gid),
+            );
           const activeProject = activeProjectId
             ? groups.find((g) => g.id === activeProjectId)
             : undefined;
           const filteredThreads = activeProject
-            ? threads.filter((turns) => threadProjectOf(turns) === activeProject.id)
+            ? threads.filter((turns) => threadMatchesProject(turns, activeProject.id))
             : threads;
           const countForProject = (gid: string) =>
-            threads.filter((turns) => threadProjectOf(turns) === gid).length;
+            threads.filter((turns) => threadMatchesProject(turns, gid)).length;
           return (
             <>
               <section className="rail-group projects-rail">
@@ -551,7 +565,7 @@ function Workspace({
                             setSeed(undefined);
                             setOrcaDraft(null);
                             const matching = threads
-                              .filter((turns) => threadProjectOf(turns) === g.id)
+                              .filter((turns) => threadMatchesProject(turns, g.id))
                               .sort((a, b) =>
                                 b[b.length - 1].updatedAt.localeCompare(a[a.length - 1].updatedAt),
                               );
@@ -634,6 +648,9 @@ function Workspace({
             experiments={experiments}
             sessions={sessions}
             groups={groups}
+            assistantMemory={assistantMemory}
+            onOpenMemory={() => setShowMemoryModal(true)}
+            onMemoryUpdated={setAssistantMemory}
             activeProjectId={activeProjectId}
             onSelectProject={setActiveProjectId}
             onOpenWorkspaces={(opts) => setWorkspaceModal({ open: true, ...opts })}
@@ -799,6 +816,14 @@ function Workspace({
           hosts={hosts}
           onSave={handleSaveConnect}
           onClose={() => setShowConnectModal(false)}
+        />
+      )}
+      {showMemoryModal && (
+        <AssistantMemoryModal
+          api={api}
+          memory={assistantMemory}
+          onMemoryUpdated={setAssistantMemory}
+          onClose={() => setShowMemoryModal(false)}
         />
       )}
       {workspaceModal.open && (

@@ -4,6 +4,7 @@ import type {
   ApprovalRequest,
   AssistantJob,
   AssistantKind,
+  AssistantMemoryState,
   ExecutionPlan,
   ExperimentComparison,
   ExternalVisibility,
@@ -24,6 +25,7 @@ import {
   ArrowUp,
   ArrowUpRight,
   BarChart2,
+  BookMarked,
   Brain,
   Check,
   ChevronDown,
@@ -220,6 +222,9 @@ interface AssistantProps {
   onNew: () => void;
   sessions: SessionSummary[];
   groups?: ProjectGroup[];
+  assistantMemory?: AssistantMemoryState;
+  onOpenMemory?: () => void;
+  onMemoryUpdated?: (memory: AssistantMemoryState) => void;
   activeProjectId?: string | null;
   onSelectProject?: (id: string | null) => void;
   onOpenWorkspaces?: (opts?: { editId?: string | null; create?: boolean }) => void;
@@ -940,6 +945,9 @@ export function AssistantView({
   onNew,
   sessions,
   groups = [],
+  assistantMemory,
+  onOpenMemory,
+  onMemoryUpdated,
   activeProjectId,
   onSelectProject,
   onOpenWorkspaces,
@@ -953,18 +961,36 @@ export function AssistantView({
   const [mode, setMode] = useState<AgentMode>(seed ? 'native' : latest?.mode ?? 'auto');
   const [strictNoTrace, setStrictNoTrace] = useState(false);
   const [cwd, setCwd] = useState(orcaDraft?.cwd ?? seed?.cwd ?? latest?.cwd ?? '');
-  const [projectGroupId, setProjectGroupId] = useState(activeProjectId ?? latest?.projectGroupId ?? '');
+  const [attachedProjectIds, setAttachedProjectIds] = useState<string[]>(() => {
+    if (latest?.attachedProjectIds?.length) return latest.attachedProjectIds;
+    if (activeProjectId) return [activeProjectId];
+    if (latest?.projectGroupId) return [latest.projectGroupId];
+    return [];
+  });
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const attachMenuRef = useRef<HTMLDivElement>(null);
+  const [rememberedJobId, setRememberedJobId] = useState<string | null>(null);
   const [customPathOpen, setCustomPathOpen] = useState(Boolean(orcaDraft?.cwd || seed?.cwd || latest?.cwd));
+  const projectGroupId = attachedProjectIds.length === 1 ? attachedProjectIds[0] : '';
 
   useEffect(() => {
-    if (activeProjectId !== undefined) {
-      setProjectGroupId(activeProjectId ?? '');
-      if (activeProjectId) {
-        setCwd('');
-        setCustomPathOpen(false);
-      }
+    if (activeProjectId) {
+      setAttachedProjectIds((prev) => (prev.includes(activeProjectId) ? prev : [activeProjectId]));
+      setCwd('');
+      setCustomPathOpen(false);
+    } else if (activeProjectId === null) {
+      setAttachedProjectIds([]);
     }
   }, [activeProjectId]);
+
+  const toggleAttachedProject = (gid: string) => {
+    setAttachedProjectIds((prev) => {
+      const next = prev.includes(gid) ? prev.filter((id) => id !== gid) : [...prev, gid];
+      if (next.length === 1) onSelectProject?.(next[0]);
+      else if (next.length === 0) onSelectProject?.(null);
+      return next;
+    });
+  };
   const [editingJobId, setEditingJobId] = useState<string | null>(null);
   const [editedGoal, setEditedGoal] = useState('');
   const [turnBusyId, setTurnBusyId] = useState<string | null>(null);
@@ -1097,11 +1123,12 @@ export function AssistantView({
     if (submitting) {
       setModelMenuOpen(false);
       setModeMenuOpen(false);
+      setAttachMenuOpen(false);
     }
   }, [submitting]);
 
   useEffect(() => {
-    if (!modelMenuOpen && !modeMenuOpen) return;
+    if (!modelMenuOpen && !modeMenuOpen && !attachMenuOpen) return;
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (modelMenuOpen && modelMenuRef.current && !modelMenuRef.current.contains(target)) {
@@ -1110,11 +1137,15 @@ export function AssistantView({
       if (modeMenuOpen && modeMenuRef.current && !modeMenuRef.current.contains(target)) {
         setModeMenuOpen(false);
       }
+      if (attachMenuOpen && attachMenuRef.current && !attachMenuRef.current.contains(target)) {
+        setAttachMenuOpen(false);
+      }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setModelMenuOpen(false);
         setModeMenuOpen(false);
+        setAttachMenuOpen(false);
       }
     };
     document.addEventListener('pointerdown', onPointerDown);
@@ -1123,7 +1154,7 @@ export function AssistantView({
       document.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [modelMenuOpen, modeMenuOpen]);
+  }, [modelMenuOpen, modeMenuOpen, attachMenuOpen]);
 
   // A discovery refresh must not silently change what the composer will send.
   useEffect(() => {
@@ -1144,13 +1175,16 @@ export function AssistantView({
     if (blocked) return;
     const goal = draft.trim();
     const previous = retry.current;
-    const project = mode === 'native' && !projectGroupId ? cwd.trim() || undefined : undefined;
-    const activeGroupId = mode !== 'background' ? projectGroupId || undefined : undefined;
+    const project = mode === 'native' && customPathOpen ? cwd.trim() || undefined : undefined;
+    const activeAttachedIds = attachedProjectIds.length ? attachedProjectIds : undefined;
+    const activeGroupId =
+      !project && activeAttachedIds?.length === 1 ? activeAttachedIds[0] : undefined;
     const effectiveStrictNoTrace = mode !== 'native' && strictNoTrace ? true : undefined;
     const request = previous && previous.goal === goal && previous.assistant === selected &&
       previous.model === (model || undefined) && previous.thinking === (thinking || undefined) &&
       previous.mode === mode && previous.strictNoTrace === effectiveStrictNoTrace &&
-      previous.cwd === project && previous.projectGroupId === activeGroupId
+      previous.cwd === project && previous.projectGroupId === activeGroupId &&
+      JSON.stringify(previous.attachedProjectIds ?? []) === JSON.stringify(activeAttachedIds ?? [])
       ? previous
       : {
           goal,
@@ -1159,6 +1193,7 @@ export function AssistantView({
           ...(effectiveStrictNoTrace ? { strictNoTrace: true } : {}),
           cwd: project,
           ...(activeGroupId ? { projectGroupId: activeGroupId } : {}),
+          ...(activeAttachedIds ? { attachedProjectIds: activeAttachedIds } : {}),
           model: model || undefined,
           thinking: thinking || undefined,
           requestId: newRequestId(),
@@ -1275,13 +1310,30 @@ export function AssistantView({
               双学习率实验 {experiments.length > 0 ? `(${experiments.length})` : ''}
             </button>
           </div>
+          {onOpenMemory && (
+            <button
+              type="button"
+              className="btn memory-btn"
+              title="管理跨会话全局记忆（偏好、设备分工与约定）"
+              aria-label="助理全局记忆"
+              onClick={onOpenMemory}
+            >
+              <BookMarked size={15} aria-hidden="true" />
+              <span className="memory-btn-label">记忆</span>
+              {assistantMemory && (assistantMemory.items.length > 0 || assistantMemory.notes.trim()) && (
+                <span className="ws-rail-count">
+                  {assistantMemory.items.length + (assistantMemory.notes.trim() ? 1 : 0)}
+                </span>
+              )}
+            </button>
+          )}
           <button className="btn new-thread" onClick={() => {
             onNew();
             setActivePanel('chat');
             setDraft('');
             setMode('auto');
             setCwd('');
-            setProjectGroupId(activeProjectId ?? '');
+            setAttachedProjectIds(activeProjectId ? [activeProjectId] : []);
             setCustomPathOpen(false);
             setError('');
             setEditingJobId(null);
@@ -1674,6 +1726,36 @@ export function AssistantView({
                             type="button"
                             className="turn-action-btn"
                             disabled={!canMutateTurn}
+                            title="将本轮要点存入跨会话全局记忆"
+                            onClick={async () => {
+                              if (!api) return;
+                              const snippet = (job.summary || job.goal).replace(/\s+/g, ' ').trim().slice(0, 220);
+                              if (!snippet) return;
+                              setTurnBusyId(job.id);
+                              setError('');
+                              try {
+                                const res = await api.editAssistantMemory({
+                                  action: 'add_item',
+                                  category: 'fact',
+                                  content: snippet,
+                                });
+                                onMemoryUpdated?.(res.memory);
+                                setRememberedJobId(job.id);
+                                setTimeout(() => setRememberedJobId((cur) => (cur === job.id ? null : cur)), 2000);
+                              } catch (err) {
+                                setError(err instanceof Error ? err.message : String(err));
+                              } finally {
+                                setTurnBusyId(null);
+                              }
+                            }}
+                          >
+                            {rememberedJobId === job.id ? <Check size={12} /> : <BookMarked size={12} />}
+                            <span>{rememberedJobId === job.id ? '已记住' : '记住'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="turn-action-btn"
+                            disabled={!canMutateTurn}
                             title="编辑此轮提问（可选择分支或回退重发）"
                             onClick={() => {
                               setEditingJobId(job.id);
@@ -1791,118 +1873,148 @@ export function AssistantView({
                   disabled={submitting}
                   placeholder={busy ? '等待当前任务完成…' : '输入任务或继续提问…'}
                 />
-                {(mode === 'native' || Boolean(projectGroupId)) && (
-                  <div className="composer-project-bar">
-                    <div className="composer-project-row">
-                      <Folder size={15} className="ws-bar-icon" aria-hidden="true" />
-                      <select
-                        className="ws-picker-select"
-                        aria-label="选择工作目录"
+                {(groups.length > 0 || mode === 'native' || attachedProjectIds.length > 0) && (
+                  <div className="composer-attach-bar" ref={attachMenuRef}>
+                    <div className="attach-chips-row">
+                      {attachedProjectIds.map((gid) => {
+                        const g = groups.find((x) => x.id === gid);
+                        if (!g) return null;
+                        const gAccess = g.accessMode ?? 'approval_required';
+                        const tooltip =
+                          `${g.name}（${accessModeShort[gAccess]}）\n` +
+                          g.members
+                            .map((m) => {
+                              const hName = hosts.find((h) => h.hostId === m.hostId)?.name ?? m.hostId;
+                              return `${hName}: ${m.cwd}`;
+                            })
+                            .join('\n');
+                        return (
+                          <span key={gid} className="attach-chip" title={tooltip}>
+                            <button
+                              type="button"
+                              className="attach-chip-main"
+                              onClick={() => onOpenWorkspaces?.({ editId: gid })}
+                            >
+                              <Folder size={12} aria-hidden="true" />
+                              <span>{g.name}</span>
+                              <span className={'ws-perm-mini ' + gAccess}>
+                                {accessModeShort[gAccess]}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="attach-chip-remove"
+                              aria-label={`移除项目 ${g.name}`}
+                              onClick={() => toggleAttachedProject(gid)}
+                            >
+                              <X size={12} />
+                            </button>
+                          </span>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        className={'attach-trigger' + (attachMenuOpen ? ' is-open' : '')}
+                        aria-haspopup="dialog"
+                        aria-expanded={attachMenuOpen}
+                        aria-label="引入项目"
                         disabled={submitting}
-                        value={
-                          customPathOpen
-                            ? '__custom__'
-                            : projectGroupId
-                              ? `group:${projectGroupId}`
-                              : cwd
-                                ? '__custom__'
-                                : ''
-                        }
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (!val) {
-                            setProjectGroupId('');
-                            setCwd('');
-                            setCustomPathOpen(false);
-                            onSelectProject?.(null);
-                          } else if (val === '__custom__') {
-                            setProjectGroupId('');
-                            setCustomPathOpen(true);
-                            onSelectProject?.(null);
-                          } else if (val.startsWith('group:')) {
-                            const nextId = val.slice('group:'.length);
-                            setProjectGroupId(nextId);
-                            setCwd('');
-                            setCustomPathOpen(false);
-                            onSelectProject?.(nextId);
-                          } else if (val.startsWith('dir:')) {
-                            const rest = val.slice('dir:'.length);
-                            const sep = rest.indexOf('::');
-                            setProjectGroupId('');
-                            setCwd(rest.slice(sep + 2));
-                            setCustomPathOpen(true);
-                            onSelectProject?.(null);
-                          }
+                        onClick={() => {
+                          setModelMenuOpen(false);
+                          setModeMenuOpen(false);
+                          setAttachMenuOpen((v) => !v);
                         }}
                       >
-                        <option value="">默认项目（按设备自动匹配）</option>
-                        {groups.map((g) => (
-                          <option key={g.id} value={`group:${g.id}`}>
-                            [项目] {g.name}{g.isDefault ? ' · 默认' : ''} ({g.members.length} 端)
-                          </option>
-                        ))}
-                        {groups.flatMap((g) =>
-                          g.members.map((m) => {
-                            const hName = hosts.find((h) => h.hostId === m.hostId)?.name ?? m.hostId;
-                            return (
-                              <option key={`${g.id}:${m.hostId}:${m.cwd}`} value={`dir:${m.hostId}::${m.cwd}`}>
-                                {hName} · {m.cwd}
-                              </option>
-                            );
-                          }),
-                        )}
-                        <option value="__custom__">手动输入路径…</option>
-                      </select>
-                      {onOpenWorkspaces && (
+                        <Plus size={13} aria-hidden="true" />
+                        <span>引入项目</span>
+                      </button>
+                      {mode === 'native' && (
                         <button
                           type="button"
-                          className="btn workspace-manage-btn"
-                          aria-label="管理项目与工作目录"
-                          onClick={() =>
-                            onOpenWorkspaces(projectGroupId ? { editId: projectGroupId } : undefined)
-                          }
+                          className={'attach-trigger' + (customPathOpen ? ' is-open' : '')}
+                          onClick={() => setCustomPathOpen((v) => !v)}
                         >
-                          {projectGroupId ? '设置' : '管理'}
+                          <Folder size={12} aria-hidden="true" />
+                          <span>{customPathOpen ? '收起路径' : '手动路径'}</span>
                         </button>
                       )}
                     </div>
-                    {projectGroupId && !customPathOpen && (() => {
-                      const activeGroup = groups.find((g) => g.id === projectGroupId);
-                      if (!activeGroup) return null;
-                      const gAccess = activeGroup.accessMode ?? 'approval_required';
-                      return (
-                        <div className="workspace-pills">
-                          <span className={'ws-perm-badge ' + gAccess}>
-                            {accessModeShort[gAccess]}
+
+                    {attachMenuOpen && (
+                      <div className="attach-popover" role="dialog" aria-label="引入项目到当前会话">
+                        <div className="mtp-head">
+                          <span className="mtp-title">
+                            <Folder size={14} aria-hidden="true" />
+                            <strong>引入项目到当前会话</strong>
                           </span>
-                          {activeGroup.members.map((m) => {
-                            const hName = hosts.find((h) => h.hostId === m.hostId)?.name ?? m.hostId;
-                            const leaf = m.cwd.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || m.cwd;
-                            const focusHint = m.focusPaths?.length ? ` · 范围 ${m.focusPaths.join('/')}` : '';
-                            return (
-                              <span
-                                key={`${m.hostId}:${m.cwd}`}
-                                className="badge"
-                                title={
-                                  m.cwd +
-                                  (m.focusPaths?.length ? `\n范围：${m.focusPaths.join(', ')}` : '') +
-                                  (m.excludePaths?.length ? `\n排除：${m.excludePaths.join(', ')}` : '')
-                                }
-                              >
-                                {hName} · {leaf}{focusHint}
-                              </span>
-                            );
-                          })}
+                          <span className="mtp-meta">已引入 {attachedProjectIds.length} 个</span>
+                          <button
+                            type="button"
+                            className="icon-button mtp-close"
+                            aria-label="关闭引入项目面板"
+                            onClick={() => setAttachMenuOpen(false)}
+                          >
+                            <X size={14} />
+                          </button>
                         </div>
-                      );
-                    })()}
-                    {(customPathOpen || (cwd && !projectGroupId)) && (
+                        <div className="attach-list" role="listbox" aria-multiselectable="true">
+                          {groups.length === 0 ? (
+                            <p className="mtp-thinking-note" style={{ padding: '8px 10px' }}>
+                              还没有项目，点击下方按钮新建后即可引入。
+                            </p>
+                          ) : (
+                            groups.map((g) => {
+                              const checked = attachedProjectIds.includes(g.id);
+                              const gAccess = g.accessMode ?? 'approval_required';
+                              return (
+                                <button
+                                  key={g.id}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={checked}
+                                  className={'attach-option' + (checked ? ' active' : '')}
+                                  onClick={() => toggleAttachedProject(g.id)}
+                                >
+                                  <span className={'attach-check-box' + (checked ? ' checked' : '')} aria-hidden="true">
+                                    {checked && <Check size={12} />}
+                                  </span>
+                                  <span className="attach-option-copy">
+                                    <strong>{g.name}</strong>
+                                    <small>
+                                      {g.members.length} 端 · {accessModeShort[gAccess]}
+                                      {g.note ? ` · ${g.note}` : ''}
+                                    </small>
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+                        {onOpenWorkspaces && (
+                          <div className="attach-popover-foot">
+                            <button
+                              type="button"
+                              className="btn ws-small-btn"
+                              style={{ width: '100%', justifyContent: 'center' }}
+                              onClick={() => {
+                                setAttachMenuOpen(false);
+                                onOpenWorkspaces({ create: groups.length === 0 });
+                              }}
+                            >
+                              {groups.length === 0 ? '新建第一个项目' : '新建 / 管理项目'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {mode === 'native' && customPathOpen && (
                       <input
                         className="ws-custom-input mono"
                         aria-label="原生会话项目目录"
                         value={cwd}
                         disabled={submitting}
-                        placeholder="执行机上的项目绝对路径，留空使用默认目录"
+                        placeholder="执行机上的项目绝对路径，留空使用已引入项目目录"
                         onChange={(e) => setCwd(e.target.value)}
                       />
                     )}

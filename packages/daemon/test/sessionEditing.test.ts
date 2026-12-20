@@ -546,3 +546,116 @@ test('editProjectGroup validates scope/permissions and JobCoordinator injects wo
     assert.equal(jPlain.plan.prompt, 'plain prompt');
   }
 });
+
+test('AssistantMemory persists across calls and JobCoordinator injects memory + live project snapshots', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-mem-snap-'));
+  const store = new SqliteStore(path.join(dir, 'db.sqlite'));
+  const host = makeHost();
+  store.upsertHost(host);
+
+  const empty = store.getAssistantMemory();
+  assert.equal(empty.notes, '');
+  assert.deepEqual(empty.items, []);
+
+  store.editAssistantMemory({ action: 'save_notes', notes: 'Mac 开发，Windows 训练' });
+  const afterAdd = store.editAssistantMemory({
+    action: 'add_item',
+    category: 'preference',
+    content: '回答简洁先给结论',
+  });
+  assert.equal(afterAdd.items.length, 1);
+  assert.equal(afterAdd.items[0].category, 'preference');
+
+  const projA = store.editProjectGroup({
+    action: 'save',
+    name: 'ProjA',
+    accessMode: 'readonly',
+    members: [{ hostId: 'mac-hub', cwd: '/work/proja' }],
+  }).saved!;
+  const projB = store.editProjectGroup({
+    action: 'save',
+    name: 'ProjB',
+    members: [{ hostId: 'mac-hub', cwd: '/work/projb' }],
+  }).saved!;
+
+  const now = new Date().toISOString();
+  store.upsertSession({
+    sessionId: 'ses_proja_1',
+    hostId: 'mac-hub',
+    harness: 'codex',
+    address: { hostId: 'mac-hub', harness: 'codex', sessionId: 'ses_proja_1' },
+    title: 'Fix auth bug',
+    cwd: '/work/proja',
+    status: 'awaiting_approval',
+    requireApprovalBeforeApply: true,
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    createdAt: now,
+    updatedAt: now,
+  });
+  store.upsertApproval({
+    id: 'apr_proja_1',
+    sessionId: 'ses_proja_1',
+    address: { hostId: 'mac-hub', harness: 'codex', sessionId: 'ses_proja_1' },
+    title: 'Apply patch',
+    description: 'Patch auth',
+    commandOrAction: 'edit',
+    risk: 'medium',
+    state: 'pending',
+    createdAt: now,
+  });
+
+  let captured: {
+    notes?: string;
+    itemCount?: number;
+    attachedCount?: number;
+    projAPending?: number;
+    projASession?: string;
+  } = {};
+
+  const coordinator = new JobCoordinator({
+    hubHostId: 'mac-hub',
+    store,
+    approvals: new ApprovalGate(store),
+    hosts: () => [host],
+    publish: () => {},
+    dispatch: async () => undefined,
+    plan: async (input) => {
+      const snapA = input.projectSnapshots?.find((p) => p.id === projA.id);
+      captured = {
+        notes: input.assistantMemory?.notes,
+        itemCount: input.assistantMemory?.items.length,
+        attachedCount: input.projectSnapshots?.filter((p) => p.attached).length,
+        projAPending: snapA?.directories[0]?.pendingApprovals,
+        projASession: snapA?.directories[0]?.recentSessions[0]?.title,
+      };
+      return { kind: 'reply', message: 'summary ok' };
+    },
+  });
+  t.after(async () => {
+    await coordinator.close();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  const job = coordinator.submit({
+    requestId: 'mem_multi_1',
+    goal: 'compare ProjA and ProjB status',
+    assistant: 'codex',
+    attachedProjectIds: [projA.id, projB.id],
+  });
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    if (store.getJob(job.id)?.status === 'completed') break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(captured.notes, 'Mac 开发，Windows 训练');
+  assert.equal(captured.itemCount, 1);
+  assert.equal(captured.attachedCount, 2);
+  assert.equal(captured.projAPending, 1);
+  assert.equal(captured.projASession, 'Fix auth bug');
+
+  const afterRemove = store.editAssistantMemory({ action: 'remove_item', id: afterAdd.items[0].id });
+  assert.equal(afterRemove.items.length, 0);
+});

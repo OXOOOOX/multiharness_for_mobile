@@ -4,6 +4,7 @@ import type {
   AntigravityTranscriptSlice,
   ApprovalRequest,
   AssistantJob,
+  AssistantMemoryState,
   AuthSessionInfo,
   AuthSessionKind,
   BotRequest,
@@ -13,6 +14,7 @@ import type {
   CollabTask,
   CollabWorkflowPresetInput,
   CreateSessionInput,
+  EditAssistantMemoryInput,
   EditProjectGroup,
   EditSuggestion,
   ExecutionPlan,
@@ -321,6 +323,14 @@ export class MultiHarnessApi {
 
   editProjectGroup(input: EditProjectGroup): Promise<{ groups: ProjectGroup[]; saved?: ProjectGroup }> {
     return this.request('/api/project-groups', { method: 'POST', body: JSON.stringify(input) });
+  }
+
+  getAssistantMemory(): Promise<{ memory: AssistantMemoryState }> {
+    return this.request('/api/assistant-memory');
+  }
+
+  editAssistantMemory(input: EditAssistantMemoryInput): Promise<{ memory: AssistantMemoryState }> {
+    return this.request('/api/assistant-memory', { method: 'POST', body: JSON.stringify(input) });
   }
 
   native(input: NativeRequest, signal?: AbortSignal): Promise<NativeResponse> {

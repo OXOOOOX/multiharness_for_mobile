@@ -4,7 +4,10 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   directoryKey,
   type AntigravityBinding,
+  type AssistantMemoryCategory,
+  type AssistantMemoryState,
   type AuthSessionInfo,
+  type EditAssistantMemoryInput,
   type EditProjectGroup,
   type EditSuggestion,
   type ExecutionPlan,
@@ -62,6 +65,12 @@ export class SqliteStore {
       CREATE TABLE IF NOT EXISTS project_groups (
         id TEXT PRIMARY KEY,
         payload TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS assistant_memory (
+        key TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS hosts (
@@ -354,6 +363,89 @@ export class SqliteStore {
   listProjectGroups(): ProjectGroup[] {
     return this.db.prepare('SELECT payload FROM project_groups ORDER BY rowid').all()
       .map(row => JSON.parse(String(row.payload)) as ProjectGroup);
+  }
+
+  getAssistantMemory(): AssistantMemoryState {
+    const row = this.db.prepare('SELECT payload FROM assistant_memory WHERE key = ?').get('global') as
+      | { payload: string }
+      | undefined;
+    if (!row) {
+      return { notes: '', items: [], updatedAt: '' };
+    }
+    try {
+      const parsed = JSON.parse(String(row.payload)) as Partial<AssistantMemoryState>;
+      return {
+        notes: typeof parsed.notes === 'string' ? parsed.notes : '',
+        items: Array.isArray(parsed.items) ? parsed.items : [],
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+      };
+    } catch {
+      return { notes: '', items: [], updatedAt: '' };
+    }
+  }
+
+  editAssistantMemory(input: EditAssistantMemoryInput): AssistantMemoryState {
+    const current = this.getAssistantMemory();
+    const updatedAt = new Date().toISOString();
+    const validCategories = new Set<string>(['preference', 'device', 'workflow', 'fact']);
+    let next: AssistantMemoryState;
+
+    if (input.action === 'save_notes') {
+      if (typeof input.notes !== 'string' || input.notes.length > 4000) {
+        throw new Error('全局记忆说明必须是字符串且不超过 4000 个字符。');
+      }
+      next = {
+        ...current,
+        notes: input.notes.trimEnd(),
+        updatedAt,
+      };
+    } else if (input.action === 'add_item') {
+      const content = typeof input.content === 'string' ? input.content.trim() : '';
+      if (!content || content.length > 500) {
+        throw new Error('记忆内容不能为空且不超过 500 个字符。');
+      }
+      if (current.items.length >= 60) {
+        throw new Error('全局记忆条目已达上限（60 条），请先清理旧条目。');
+      }
+      let category: AssistantMemoryCategory | undefined;
+      if (input.category !== undefined) {
+        if (!validCategories.has(input.category)) {
+          throw new Error('不支持的记忆分类。');
+        }
+        category = input.category;
+      }
+      next = {
+        ...current,
+        items: [
+          ...current.items,
+          {
+            id: crypto.randomUUID(),
+            content,
+            ...(category ? { category } : {}),
+            updatedAt,
+          },
+        ],
+        updatedAt,
+      };
+    } else if (input.action === 'remove_item') {
+      if (typeof input.id !== 'string' || !input.id.trim()) {
+        throw new Error('请指定要删除的记忆条目 ID。');
+      }
+      next = {
+        ...current,
+        items: current.items.filter((it) => it.id !== input.id),
+        updatedAt,
+      };
+    } else {
+      throw new Error('不支持的记忆操作。');
+    }
+
+    this.db.prepare(`
+      INSERT INTO assistant_memory (key, payload, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at
+    `).run('global', JSON.stringify(next), updatedAt);
+    return next;
   }
 
   // Only the hub edits these labels. Paths are revalidated on the owning device

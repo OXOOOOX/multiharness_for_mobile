@@ -1,6 +1,26 @@
 export type AssistantKind = 'codex' | 'gemini' | 'deepseek' | 'antigravity';
 export type AgentMode = 'auto' | 'native' | 'background';
 
+export type AssistantMemoryCategory = 'preference' | 'device' | 'workflow' | 'fact';
+
+export interface AssistantMemoryItem {
+  id: string;
+  content: string;
+  category?: AssistantMemoryCategory;
+  updatedAt: string;
+}
+
+export interface AssistantMemoryState {
+  notes: string;
+  items: AssistantMemoryItem[];
+  updatedAt: string;
+}
+
+export type EditAssistantMemoryInput =
+  | { action: 'save_notes'; notes: string }
+  | { action: 'add_item'; content: string; category?: AssistantMemoryCategory }
+  | { action: 'remove_item'; id: string };
+
 export type AssistantPlan =
   | { kind: 'reply'; message: string }
   | { kind: 'train-smoke'; hostId: string; message: string }
@@ -19,6 +39,7 @@ export interface SubmitJobInput {
   strictNoTrace?: boolean;
   cwd?: string;
   projectGroupId?: string;
+  attachedProjectIds?: string[];
 }
 
 export interface ForkAssistantThreadInput {
@@ -34,6 +55,7 @@ export interface ForkAssistantThreadInput {
   strictNoTrace?: boolean;
   cwd?: string;
   projectGroupId?: string;
+  attachedProjectIds?: string[];
   requestId?: string;
 }
 

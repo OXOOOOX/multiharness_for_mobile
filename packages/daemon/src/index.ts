@@ -700,6 +700,7 @@ export async function createDaemon(
       hosts: listHosts(),
       jobs: store.listJobs(),
       projectGroups: store.listProjectGroups(),
+      assistantMemory: store.getAssistantMemory(),
       bots: bots ? store.listBots() : undefined,
       savedSuggestions: store.savedSuggestions(),
       sessions: store.listSessions(),
@@ -920,6 +921,11 @@ export async function createDaemon(
         const result = store.editProjectGroup(input);
         wsHub?.broadcast({ type: 'project_groups', groups: result.groups });
         return result;
+      },
+      editAssistantMemory: input => {
+        const memory = store.editAssistantMemory(input);
+        wsHub?.broadcast({ type: 'assistant_memory', memory });
+        return memory;
       },
       store,
       getSnapshot,

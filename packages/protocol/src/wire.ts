@@ -1,6 +1,6 @@
 import type { ProjectBot } from './bots.js';
 import type { ApprovalRequest, ResolveApprovalInput } from './approval.js';
-import type { AssistantJob, JobDispatch, JobExecution } from './jobs.js';
+import type { AssistantJob, AssistantMemoryState, JobDispatch, JobExecution } from './jobs.js';
 import type { ProjectRequest } from './project.js';
 import type { BridgeSessionsRequest } from './bridgeSessions.js';
 import type { ProjectGroup, SavedSuggestion } from './projectGroups.js';
@@ -25,6 +25,7 @@ export interface SystemSnapshot {
   projectGroups?: ProjectGroup[];
   bots?: ProjectBot[];
   savedSuggestions?: SavedSuggestion[];
+  assistantMemory?: AssistantMemoryState;
   hosts: HostInfo[];
   sessions: SessionSummary[];
   approvals: ApprovalRequest[];
@@ -58,6 +59,7 @@ export type ClientInboundFrame =
   | { type: 'mailbox_message'; message: MailboxMessage }
   | { type: 'task_update'; task: CollabTask }
   | { type: 'saved_suggestions'; items: SavedSuggestion[] }
+  | { type: 'assistant_memory'; memory: AssistantMemoryState }
   | { type: 'bots'; bots: ProjectBot[] }
   | { type: 'project_groups'; groups: ProjectGroup[] }
   | { type: 'job_update'; job: AssistantJob }

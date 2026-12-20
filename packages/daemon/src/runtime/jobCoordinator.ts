@@ -1,19 +1,20 @@
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type {
-  AssistantJob,
-  AssistantKind,
-  AssistantPlan,
-  ForkAssistantThreadInput,
-  HostInfo,
-  JobDispatch,
-  JobExecution,
-  JobStatus,
-  ProjectDirectory,
-  ProjectGroup,
-  RewindAssistantThreadInput,
-  SourceKind,
-  SubmitJobInput,
+import {
+  directoryKey,
+  type AssistantJob,
+  type AssistantKind,
+  type AssistantPlan,
+  type ForkAssistantThreadInput,
+  type HostInfo,
+  type JobDispatch,
+  type JobExecution,
+  type JobStatus,
+  type ProjectDirectory,
+  type ProjectGroup,
+  type RewindAssistantThreadInput,
+  type SourceKind,
+  type SubmitJobInput,
 } from '@multiharness/protocol';
 
 function harnessToSourceKind(harness: AssistantKind): SourceKind {
@@ -30,7 +31,12 @@ function harnessToSourceKind(harness: AssistantKind): SourceKind {
 }
 import type { ApprovalGate } from './approvalGate.js';
 import type { SqliteStore } from '../store/sqliteStore.js';
-import { checkAssistant, isProjectPath, planAssistant } from './assistant.js';
+import {
+  checkAssistant,
+  isProjectPath,
+  planAssistant,
+  type ProjectLiveSummary,
+} from './assistant.js';
 import type { AntigravityAssistantContext } from './antigravity/adapter.js';
 
 interface CoordinatorDeps {
@@ -102,6 +108,63 @@ function applyProjectScopeToPrompt(
   return `${lines.join('\n')}\n\n${prompt}`;
 }
 
+function buildProjectSnapshots(
+  groups: ProjectGroup[],
+  attachedIds: string[],
+  hosts: HostInfo[],
+  store: SqliteStore,
+): ProjectLiveSummary[] {
+  if (!groups.length) return [];
+  const attachedSet = new Set(attachedIds);
+  const hostMap = new Map(hosts.map((h) => [h.hostId, h]));
+  const sessions = store.listSessions();
+  const pendingApprovals = store.listApprovals().filter((a) => a.state === 'pending');
+  const bots = store.listBots();
+
+  const summaries: ProjectLiveSummary[] = groups.map((g) => {
+    const memberKeys = new Set(g.members.map((m) => directoryKey(m)));
+    const matchingBot = bots.find((b) => b.members.some((m) => memberKeys.has(directoryKey(m))));
+    const projectMemory = matchingBot?.memory?.trim().slice(0, 600) || undefined;
+    return {
+      id: g.id,
+      name: g.name,
+      attached: attachedSet.has(g.id),
+      ...(g.isDefault ? { isDefault: true } : {}),
+      ...(g.accessMode ? { accessMode: g.accessMode } : {}),
+      ...(g.note ? { note: g.note } : {}),
+      ...(projectMemory ? { projectMemory } : {}),
+      directories: g.members.map((m) => {
+        const key = directoryKey(m);
+        const host = hostMap.get(m.hostId);
+        const matchedSessions = sessions
+          .filter((s) => directoryKey({ hostId: s.hostId, cwd: s.worktreePath || s.cwd }) === key)
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        const sessionIds = new Set(matchedSessions.map((s) => s.sessionId));
+        const pendingCount = pendingApprovals.filter((a) => sessionIds.has(a.sessionId)).length;
+        return {
+          hostId: m.hostId,
+          hostName: host?.name ?? m.hostId,
+          online: Boolean(host?.online),
+          cwd: m.cwd,
+          ...(m.accessMode ? { accessMode: m.accessMode } : {}),
+          ...(m.focusPaths?.length ? { focusPaths: m.focusPaths } : {}),
+          ...(m.excludePaths?.length ? { excludePaths: m.excludePaths } : {}),
+          pendingApprovals: pendingCount,
+          recentSessions: matchedSessions.slice(0, 3).map((s) => ({
+            title: s.title.slice(0, 80),
+            harness: s.harness,
+            status: s.status,
+            native: Boolean(s.native),
+            updatedAt: s.updatedAt,
+          })),
+        };
+      }),
+    };
+  });
+
+  return summaries.sort((a, b) => Number(b.attached) - Number(a.attached));
+}
+
 function bindPlan(
   job: AssistantJob,
   proposal: JobDispatch['plan'],
@@ -146,6 +209,18 @@ function bindPlan(
       cwd = member.cwd;
       resolvedGroup = group;
       resolvedMember = member;
+    }
+  }
+  if (!cwd && job.attachedProjectIds?.length) {
+    for (const gid of job.attachedProjectIds) {
+      const group = projectGroups.find(g => g.id === gid);
+      const member = group?.members.find(m => m.hostId === target.hostId);
+      if (member) {
+        cwd = member.cwd;
+        resolvedGroup = group;
+        resolvedMember = member;
+        break;
+      }
     }
   }
   if (!cwd) {
@@ -215,8 +290,34 @@ export class JobCoordinator {
         input.projectGroupId.length > 120 || /[\x00-\x1f]/.test(input.projectGroupId))) {
       throw new Error('无效的多端工作目录 ID。');
     }
+    let attachedList: string[] | undefined;
+    if (input.attachedProjectIds !== undefined) {
+      if (!Array.isArray(input.attachedProjectIds) || input.attachedProjectIds.length > 8) {
+        throw new Error('单个会话最多可引入 8 个项目。');
+      }
+      const seen = new Set<string>();
+      const normalized: string[] = [];
+      for (const rawId of input.attachedProjectIds) {
+        if (typeof rawId !== 'string' || rawId.length > 120 || /[\x00-\x1f]/.test(rawId)) {
+          throw new Error('引入的项目 ID 无效。');
+        }
+        const trimmed = rawId.trim();
+        if (trimmed && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          normalized.push(trimmed);
+        }
+      }
+      attachedList = normalized.length ? normalized : undefined;
+    }
     const cwd = input.cwd?.trim() || undefined;
-    const projectGroupId = input.projectGroupId?.trim() || undefined;
+    let projectGroupId = input.projectGroupId?.trim() || undefined;
+    if (projectGroupId && attachedList && !attachedList.includes(projectGroupId)) {
+      attachedList = [projectGroupId, ...attachedList].slice(0, 8);
+    } else if (projectGroupId && !attachedList) {
+      attachedList = [projectGroupId];
+    } else if (!projectGroupId && attachedList?.length === 1) {
+      projectGroupId = attachedList[0];
+    }
     if (mode === 'background' && cwd) throw new Error('后台任务使用独立临时目录。');
     const id = 'job_' + requestId;
     const existing = this.deps.store.getJob(id);
@@ -224,7 +325,8 @@ export class JobCoordinator {
       if (existing.goal !== goal || existing.assistant !== assistant || existing.threadId !== (threadId ?? id) ||
           existing.model !== model || existing.thinking !== thinking ||
           (existing.mode ?? 'auto') !== mode || Boolean(existing.strictNoTrace) !== strictNoTrace ||
-          existing.cwd !== cwd || existing.projectGroupId !== projectGroupId) {
+          existing.cwd !== cwd || existing.projectGroupId !== projectGroupId ||
+          !isDeepStrictEqual(existing.attachedProjectIds ?? [], attachedList ?? [])) {
         throw new Error('请求 ID 已用于另一条消息。');
       }
       return existing;
@@ -240,6 +342,7 @@ export class JobCoordinator {
     const job: AssistantJob = {
       id, requestId, goal, assistant, model, thinking, mode, cwd, threadId: threadId ?? id, status: 'planning',
       ...(projectGroupId ? { projectGroupId } : {}),
+      ...(attachedList ? { attachedProjectIds: attachedList } : {}),
       ...(strictNoTrace ? { strictNoTrace: true } : {}),
       logs: [], createdAt: now(), updatedAt: now(),
     };
@@ -296,6 +399,7 @@ export class JobCoordinator {
         strictNoTrace: input.strictNoTrace,
         cwd: input.cwd,
         projectGroupId: input.projectGroupId,
+        attachedProjectIds: input.attachedProjectIds,
       });
       const tagged: AssistantJob = {
         ...created,
@@ -339,6 +443,7 @@ export class JobCoordinator {
         strictNoTrace: input.strictNoTrace,
         cwd: input.cwd,
         projectGroupId: input.projectGroupId,
+        attachedProjectIds: input.attachedProjectIds,
       });
       newJob = {
         ...submitted,
@@ -393,10 +498,14 @@ export class JobCoordinator {
   private async prepare(job: AssistantJob, hosts: HostInfo[], history: string[]): Promise<void> {
     const signal = this.shutdown.signal;
     const projectGroups = this.deps.store.listProjectGroups();
+    const assistantMemory = this.deps.store.getAssistantMemory();
+    const attachedIds = job.attachedProjectIds ?? (job.projectGroupId ? [job.projectGroupId] : []);
+    const projectSnapshots = buildProjectSnapshots(projectGroups, attachedIds, hosts, this.deps.store);
     const antigravityContext = this.deps.resolveAntigravityContext?.(job.goal, history);
     const proposal = await (this.deps.plan ?? planAssistant)({
       goal: job.goal, assistant: job.assistant, mode: job.mode, hosts, history, signal,
       model: job.model, thinking: job.thinking, projectGroups,
+      assistantMemory, attachedProjectIds: attachedIds, projectSnapshots,
       ...(antigravityContext ? { antigravityContext } : {}),
     });
     signal.throwIfAborted();
