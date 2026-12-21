@@ -5,6 +5,7 @@ import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import type {
   ApprovalRequest,
+  JobDispatch,
   JobExecution,
   CollabWorkflowPresetInput,
   CreateSessionInput,
@@ -334,6 +335,28 @@ export async function createDaemon(
     }
     return out;
   };
+  const dispatchExecution = async (
+    dispatch: JobDispatch,
+    queryOnly: boolean,
+  ): Promise<JobExecution | undefined> => {
+    const { id, plan } = dispatch;
+    if (plan.hostId === config.hostId) {
+      if (queryOnly) return store.getExecution(id);
+      try {
+        return runner.start({ id, plan });
+      } catch (error) {
+        throw new RejectedDispatch(String(error));
+      }
+    }
+    if (!wsHub) throw new Error('Hub 未启动。');
+    const response = await wsHub.invokeSpokeRpc(plan.hostId, queryOnly
+      ? { action: 'get_execution', payload: { id } }
+      : { action: 'start_job', payload: { id, plan } }) as JobExecution | undefined;
+    if (response && (response.id !== id || response.plan?.hostId !== plan.hostId)) {
+      throw new RejectedDispatch('远端任务身份不匹配。');
+    }
+    return response;
+  };
   const coordinator = new JobCoordinator({
     store,
     plan: planner,
@@ -344,25 +367,13 @@ export async function createDaemon(
     hosts: listHosts,
     publish: job => wsHub?.broadcast({ type: 'job_update', job }),
     publishAll: jobs => wsHub?.broadcast({ type: 'jobs_snapshot', jobs }),
+    dispatchExecution,
     dispatch: async (job, queryOnly) => {
       const { id, plan } = job;
-      if (!plan || plan.kind === 'reply') throw new RejectedDispatch('缺少派工计划。');
-      if (plan.hostId === config.hostId) {
-        if (queryOnly) return store.getExecution(id);
-        try {
-          return runner.start({ id, plan });
-        } catch (error) {
-          throw new RejectedDispatch(String(error));
-        }
+      if (!plan || plan.kind === 'reply' || plan.kind === 'swarm') {
+        throw new RejectedDispatch('缺少派工计划。');
       }
-      if (!wsHub) throw new Error('Hub 未启动。');
-      const response = await wsHub.invokeSpokeRpc(plan.hostId, queryOnly
-        ? { action: 'get_execution', payload: { id } }
-        : { action: 'start_job', payload: { id, plan } }) as JobExecution | undefined;
-      if (response && (response.id !== id || response.plan?.hostId !== plan.hostId)) {
-        throw new RejectedDispatch('远端任务身份不匹配。');
-      }
-      return response;
+      return dispatchExecution({ id, plan }, queryOnly);
     },
   });
   if (config.mode === 'hub') coordinator.recover();
@@ -826,7 +837,9 @@ export async function createDaemon(
       hosts: listHosts(),
       jobs: store.listJobs(),
       projectGroups: store.listProjectGroups(),
-      assistantMemory: store.getAssistantMemory(),
+      assistantProfiles: store.listAssistantProfiles(),
+      assistantMemory: store.getAssistantMemory('global'),
+      assistantScopedMemories: store.listAssistantScopedMemories(),
       bots: bots ? store.listBots() : undefined,
       savedSuggestions: store.savedSuggestions(),
       sessions: store.listSessions(),
@@ -1048,9 +1061,18 @@ export async function createDaemon(
         wsHub?.broadcast({ type: 'project_groups', groups: result.groups });
         return result;
       },
+      editAssistantProfile: input => {
+        const result = store.editAssistantProfile(input);
+        wsHub?.broadcast({ type: 'assistant_profiles', profiles: result.profiles });
+        if (input.action === 'delete') {
+          wsHub?.broadcast({ type: 'jobs_snapshot', jobs: store.listJobs() });
+        }
+        return result;
+      },
       editAssistantMemory: input => {
+        const scope = typeof input.scope === 'string' && input.scope.trim() ? input.scope.trim() : 'global';
         const memory = store.editAssistantMemory(input);
-        wsHub?.broadcast({ type: 'assistant_memory', memory });
+        wsHub?.broadcast({ type: 'assistant_memory', memory, scope });
         return memory;
       },
       store,

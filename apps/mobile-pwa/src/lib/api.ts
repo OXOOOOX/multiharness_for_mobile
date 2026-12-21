@@ -5,6 +5,7 @@ import type {
   ApprovalRequest,
   AssistantJob,
   AssistantMemoryState,
+  AssistantProfile,
   AuthSessionInfo,
   AuthSessionKind,
   BotRequest,
@@ -15,6 +16,7 @@ import type {
   CollabWorkflowPresetInput,
   CreateSessionInput,
   EditAssistantMemoryInput,
+  EditAssistantProfileInput,
   EditProjectGroup,
   EditSuggestion,
   ExecutionPlan,
@@ -325,11 +327,20 @@ export class MultiHarnessApi {
     return this.request('/api/project-groups', { method: 'POST', body: JSON.stringify(input) });
   }
 
-  getAssistantMemory(): Promise<{ memory: AssistantMemoryState }> {
-    return this.request('/api/assistant-memory');
+  listAssistantProfiles(): Promise<{ profiles: AssistantProfile[] }> {
+    return this.request('/api/assistants');
   }
 
-  editAssistantMemory(input: EditAssistantMemoryInput): Promise<{ memory: AssistantMemoryState }> {
+  editAssistantProfile(input: EditAssistantProfileInput): Promise<{ profiles: AssistantProfile[]; profile?: AssistantProfile }> {
+    return this.request('/api/assistants', { method: 'POST', body: JSON.stringify(input) });
+  }
+
+  getAssistantMemory(scope = 'global'): Promise<{ memory: AssistantMemoryState; scope?: string }> {
+    const qs = scope && scope !== 'global' ? `?scope=${encodeURIComponent(scope)}` : '';
+    return this.request(`/api/assistant-memory${qs}`);
+  }
+
+  editAssistantMemory(input: EditAssistantMemoryInput): Promise<{ memory: AssistantMemoryState; scope?: string }> {
     return this.request('/api/assistant-memory', { method: 'POST', body: JSON.stringify(input) });
   }
 

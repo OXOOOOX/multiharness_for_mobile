@@ -2,12 +2,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  DEFAULT_ASSISTANT_PROFILE_ID,
   directoryKey,
+  type AgentMode,
   type AntigravityBinding,
+  type AssistantKind,
   type AssistantMemoryCategory,
   type AssistantMemoryState,
+  type AssistantProfile,
+  type AssistantProfileIcon,
   type AuthSessionInfo,
   type EditAssistantMemoryInput,
+  type EditAssistantProfileInput,
   type EditProjectGroup,
   type EditSuggestion,
   type ExecutionPlan,
@@ -81,6 +87,12 @@ export class SqliteStore {
 
       CREATE TABLE IF NOT EXISTS assistant_memory (
         key TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS assistant_profiles (
+        id TEXT PRIMARY KEY,
         payload TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -377,15 +389,230 @@ export class SqliteStore {
       .map(row => JSON.parse(String(row.payload)) as ProjectGroup);
   }
 
-  getAssistantMemory(): AssistantMemoryState {
-    const row = this.db.prepare('SELECT payload FROM assistant_memory WHERE key = ?').get('global') as
-      | { payload: string }
-      | undefined;
-    if (!row) {
-      return { notes: '', items: [], updatedAt: '' };
+  private buildDefaultAssistantProfile(nowIso = new Date().toISOString()): AssistantProfile {
+    return {
+      id: DEFAULT_ASSISTANT_PROFILE_ID,
+      name: '通用助理',
+      role: '跨设备统筹与日常协作总助',
+      icon: 'sparkles',
+      maxParallelSubagents: 3,
+      isDefault: true,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+  }
+
+  ensureDefaultAssistantProfile(): AssistantProfile {
+    const existing = this.db.prepare('SELECT payload FROM assistant_profiles WHERE id = ?')
+      .get(DEFAULT_ASSISTANT_PROFILE_ID) as { payload: string } | undefined;
+    if (existing) {
+      try {
+        return { ...(JSON.parse(String(existing.payload)) as AssistantProfile), id: DEFAULT_ASSISTANT_PROFILE_ID, isDefault: true };
+      } catch {
+        // Fall through to re-seed default profile if corrupted.
+      }
     }
+    const def = this.buildDefaultAssistantProfile();
+    this.db.prepare(`
+      INSERT INTO assistant_profiles (id, payload, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at
+    `).run(def.id, JSON.stringify(def), def.updatedAt);
+    return def;
+  }
+
+  listAssistantProfiles(): AssistantProfile[] {
+    this.ensureDefaultAssistantProfile();
+    const rows = this.db.prepare('SELECT payload FROM assistant_profiles ORDER BY rowid ASC').all() as Array<{ payload: string }>;
+    const profiles: AssistantProfile[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(String(row.payload)) as AssistantProfile;
+        if (parsed && typeof parsed.id === 'string' && typeof parsed.name === 'string') {
+          profiles.push(parsed.id === DEFAULT_ASSISTANT_PROFILE_ID ? { ...parsed, isDefault: true } : parsed);
+        }
+      } catch {
+        // Skip malformed row.
+      }
+    }
+    return profiles.sort((a, b) => Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault)));
+  }
+
+  getAssistantProfile(id: string): AssistantProfile | undefined {
+    const targetId = id.trim();
+    if (!targetId) return undefined;
+    if (targetId === DEFAULT_ASSISTANT_PROFILE_ID) {
+      return this.ensureDefaultAssistantProfile();
+    }
+    const row = this.db.prepare('SELECT payload FROM assistant_profiles WHERE id = ?').get(targetId) as { payload: string } | undefined;
+    if (!row) return undefined;
     try {
-      const parsed = JSON.parse(String(row.payload)) as Partial<AssistantMemoryState>;
+      return JSON.parse(String(row.payload)) as AssistantProfile;
+    } catch {
+      return undefined;
+    }
+  }
+
+  editAssistantProfile(input: EditAssistantProfileInput): { profiles: AssistantProfile[]; profile?: AssistantProfile } {
+    this.ensureDefaultAssistantProfile();
+    const validIcons = new Set<AssistantProfileIcon>(['sparkles', 'code', 'compass', 'layers', 'bot', 'flask']);
+    const validHarnesses = new Set<AssistantKind>(['codex', 'gemini', 'deepseek', 'antigravity']);
+    const validModes = new Set<AgentMode>(['auto', 'native', 'background']);
+    const normalizeStringList = (raw: unknown, maxItems: number, maxLen: number, label: string): string[] | undefined => {
+      if (raw === undefined) return undefined;
+      if (!Array.isArray(raw) || raw.length > maxItems) {
+        throw new Error(`${label}最多支持 ${maxItems} 项。`);
+      }
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const item of raw) {
+        if (typeof item !== 'string' || /[\x00-\x1f]/.test(item)) {
+          throw new Error(`${label}包含无效字符。`);
+        }
+        const trimmed = item.trim();
+        if (!trimmed) continue;
+        if (trimmed.length > maxLen) throw new Error(`${label}单项不能超过 ${maxLen} 个字符。`);
+        if (!seen.has(trimmed)) {
+          seen.add(trimmed);
+          out.push(trimmed);
+        }
+      }
+      return out.length ? out : undefined;
+    };
+
+    if (input.action === 'delete') {
+      const targetId = typeof input.id === 'string' ? input.id.trim() : '';
+      if (!targetId) throw new Error('请指定要删除的助理 ID。');
+      if (targetId === DEFAULT_ASSISTANT_PROFILE_ID) throw new Error('默认通用助理不可删除。');
+      const existing = this.getAssistantProfile(targetId);
+      if (!existing) throw new Error('未找到指定的助理。');
+      this.withTransaction(() => {
+        this.db.prepare('DELETE FROM assistant_profiles WHERE id = ?').run(targetId);
+        this.db.prepare('DELETE FROM assistant_memory WHERE key = ?').run(`profile:${targetId}`);
+        this.db.prepare(`
+          UPDATE assistant_jobs
+          SET payload = json_set(payload, '$.profileId', ?)
+          WHERE json_extract(payload, '$.profileId') = ?
+        `).run(DEFAULT_ASSISTANT_PROFILE_ID, targetId);
+      });
+      return { profiles: this.listAssistantProfiles() };
+    }
+
+    if (input.action !== 'save') {
+      throw new Error('不支持的助理配置操作。');
+    }
+    const name = typeof input.name === 'string' ? input.name.trim() : '';
+    if (!name || name.length > 40 || /[\x00-\x1f]/.test(name)) {
+      throw new Error('助理名称不能为空且不超过 40 个字符。');
+    }
+    const role = typeof input.role === 'string' ? input.role.trim() : undefined;
+    if (role && (role.length > 120 || /[\x00-\x1f]/.test(role))) {
+      throw new Error('助理职责说明不能超过 120 个字符。');
+    }
+    const icon = input.icon;
+    if (icon !== undefined && !validIcons.has(icon)) {
+      throw new Error('不支持的助理图标。');
+    }
+    const systemPrompt = typeof input.systemPrompt === 'string' ? input.systemPrompt.trim() : undefined;
+    if (systemPrompt && systemPrompt.length > 4000) {
+      throw new Error('助理角色规则不能超过 4000 个字符。');
+    }
+    const defaultHarness = input.defaultHarness;
+    if (defaultHarness !== undefined && !validHarnesses.has(defaultHarness)) {
+      throw new Error('不支持的默认 Harness。');
+    }
+    const defaultModel = typeof input.defaultModel === 'string' ? input.defaultModel.trim() || undefined : undefined;
+    if (defaultModel && defaultModel.length > 120) {
+      throw new Error('默认模型标识过长。');
+    }
+    const defaultThinking = typeof input.defaultThinking === 'string' ? input.defaultThinking.trim() || undefined : undefined;
+    if (defaultThinking && defaultThinking.length > 40) {
+      throw new Error('默认思考强度标识过长。');
+    }
+    const defaultMode = input.defaultMode;
+    if (defaultMode !== undefined && !validModes.has(defaultMode)) {
+      throw new Error('不支持的默认执行模式。');
+    }
+    const defaultProjectIds = normalizeStringList(input.defaultProjectIds, 8, 120, '默认引入项目');
+    const enabledTools = normalizeStringList(input.enabledTools, 16, 64, '启用插件工具');
+    const rawParallel = input.maxParallelSubagents;
+    let maxParallelSubagents = 3;
+    if (rawParallel !== undefined) {
+      if (!Number.isInteger(rawParallel) || rawParallel < 1 || rawParallel > 4) {
+        throw new Error('并发子任务上限必须为 1 至 4 的整数。');
+      }
+      maxParallelSubagents = rawParallel;
+    }
+
+    const nowIso = new Date().toISOString();
+    const requestedId = typeof input.id === 'string' ? input.id.trim() : '';
+    let profile: AssistantProfile;
+    if (requestedId) {
+      const existing = this.getAssistantProfile(requestedId);
+      if (!existing) throw new Error('未找到指定的助理。');
+      profile = {
+        id: existing.id,
+        name,
+        ...(role ? { role } : {}),
+        ...(icon ? { icon } : { icon: existing.icon ?? 'sparkles' }),
+        ...(systemPrompt ? { systemPrompt } : {}),
+        ...(defaultHarness ? { defaultHarness } : {}),
+        ...(defaultModel ? { defaultModel } : {}),
+        ...(defaultThinking ? { defaultThinking } : {}),
+        ...(defaultMode ? { defaultMode } : {}),
+        ...(defaultProjectIds ? { defaultProjectIds } : {}),
+        maxParallelSubagents,
+        ...(enabledTools ? { enabledTools } : {}),
+        ...(existing.id === DEFAULT_ASSISTANT_PROFILE_ID ? { isDefault: true } : {}),
+        createdAt: existing.createdAt,
+        updatedAt: nowIso,
+      };
+    } else {
+      const currentProfiles = this.listAssistantProfiles();
+      if (currentProfiles.length >= 20) {
+        throw new Error('助理数量已达上限（20 个），请先删除不常用的助理。');
+      }
+      profile = {
+        id: `asst_${crypto.randomUUID().slice(0, 8)}`,
+        name,
+        ...(role ? { role } : {}),
+        icon: icon ?? 'bot',
+        ...(systemPrompt ? { systemPrompt } : {}),
+        ...(defaultHarness ? { defaultHarness } : {}),
+        ...(defaultModel ? { defaultModel } : {}),
+        ...(defaultThinking ? { defaultThinking } : {}),
+        ...(defaultMode ? { defaultMode } : {}),
+        ...(defaultProjectIds ? { defaultProjectIds } : {}),
+        maxParallelSubagents,
+        ...(enabledTools ? { enabledTools } : {}),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+    }
+
+    this.db.prepare(`
+      INSERT INTO assistant_profiles (id, payload, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at
+    `).run(profile.id, JSON.stringify(profile), nowIso);
+
+    return { profiles: this.listAssistantProfiles(), profile };
+  }
+
+  private resolveMemoryDbKey(scope?: string): { scope: string; dbKey: string } {
+    const clean = typeof scope === 'string' ? scope.trim() : '';
+    if (!clean || clean === 'global') {
+      return { scope: 'global', dbKey: 'global' };
+    }
+    if (clean.length > 120 || /[\x00-\x1f:]/.test(clean)) {
+      throw new Error('无效的记忆作用域。');
+    }
+    return { scope: clean, dbKey: `profile:${clean}` };
+  }
+
+  private parseMemoryPayload(payload: string): AssistantMemoryState {
+    try {
+      const parsed = JSON.parse(payload) as Partial<AssistantMemoryState>;
       return {
         notes: typeof parsed.notes === 'string' ? parsed.notes : '',
         items: Array.isArray(parsed.items) ? parsed.items : [],
@@ -396,15 +623,45 @@ export class SqliteStore {
     }
   }
 
+  getAssistantMemory(scope = 'global'): AssistantMemoryState {
+    const { dbKey } = this.resolveMemoryDbKey(scope);
+    const row = this.db.prepare('SELECT payload FROM assistant_memory WHERE key = ?').get(dbKey) as
+      | { payload: string }
+      | undefined;
+    if (!row) {
+      return { notes: '', items: [], updatedAt: '' };
+    }
+    return this.parseMemoryPayload(String(row.payload));
+  }
+
+  listAssistantScopedMemories(): Record<string, AssistantMemoryState> {
+    const rows = this.db.prepare("SELECT key, payload FROM assistant_memory WHERE key LIKE 'profile:%'").all() as Array<{
+      key: string;
+      payload: string;
+    }>;
+    const map: Record<string, AssistantMemoryState> = {};
+    for (const row of rows) {
+      const profileId = String(row.key).slice('profile:'.length);
+      if (profileId) {
+        map[profileId] = this.parseMemoryPayload(String(row.payload));
+      }
+    }
+    return map;
+  }
+
   editAssistantMemory(input: EditAssistantMemoryInput): AssistantMemoryState {
-    const current = this.getAssistantMemory();
+    const { scope, dbKey } = this.resolveMemoryDbKey(input.scope);
+    if (scope !== 'global' && !this.getAssistantProfile(scope)) {
+      throw new Error('指定的助理不存在。');
+    }
+    const current = this.getAssistantMemory(scope);
     const updatedAt = new Date().toISOString();
     const validCategories = new Set<string>(['preference', 'device', 'workflow', 'fact']);
     let next: AssistantMemoryState;
 
     if (input.action === 'save_notes') {
       if (typeof input.notes !== 'string' || input.notes.length > 4000) {
-        throw new Error('全局记忆说明必须是字符串且不超过 4000 个字符。');
+        throw new Error('记忆说明必须是字符串且不超过 4000 个字符。');
       }
       next = {
         ...current,
@@ -417,7 +674,7 @@ export class SqliteStore {
         throw new Error('记忆内容不能为空且不超过 500 个字符。');
       }
       if (current.items.length >= 60) {
-        throw new Error('全局记忆条目已达上限（60 条），请先清理旧条目。');
+        throw new Error('记忆条目已达上限（60 条），请先清理旧条目。');
       }
       let category: AssistantMemoryCategory | undefined;
       if (input.category !== undefined) {
@@ -456,7 +713,7 @@ export class SqliteStore {
       INSERT INTO assistant_memory (key, payload, updated_at)
       VALUES (?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at
-    `).run('global', JSON.stringify(next), updatedAt);
+    `).run(dbKey, JSON.stringify(next), updatedAt);
     return next;
   }
 

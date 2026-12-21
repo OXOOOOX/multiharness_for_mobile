@@ -1,25 +1,28 @@
 import { type CSSProperties, useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  AgentMode,
-  ApprovalRequest,
-  AssistantJob,
-  AssistantKind,
-  AssistantMemoryState,
-  ExecutionPlan,
-  ExperimentComparison,
-  ExternalVisibility,
-  HostInfo,
-  JobStatus,
-  LrTrialMetrics,
-  OrcaDraft,
-  PlanStep,
-  ProjectGroup,
-  ReferencedSessionRef,
-  ResolveApprovalInput,
-  SessionSummary,
-  SubmitExperimentInput,
-  SubmitJobInput,
-  SubmitPlanInput,
+import {
+  DEFAULT_ASSISTANT_PROFILE_ID,
+  type AgentMode,
+  type ApprovalRequest,
+  type AssistantJob,
+  type AssistantKind,
+  type AssistantMemoryState,
+  type AssistantProfile,
+  type ExecutionPlan,
+  type ExperimentComparison,
+  type ExternalVisibility,
+  type HostInfo,
+  type JobStatus,
+  type LrTrialMetrics,
+  type OrcaDraft,
+  type PlanStep,
+  type ProjectGroup,
+  type ReferencedSessionRef,
+  type ResolveApprovalInput,
+  type SessionSummary,
+  type SubmitExperimentInput,
+  type SubmitJobInput,
+  type SubmitPlanInput,
+  type SwarmSubtaskState,
 } from '@multiharness/protocol';
 import {
   AlertTriangle,
@@ -50,6 +53,7 @@ import {
 } from 'lucide-react';
 import { navigation, platformLabel } from './HostBar';
 import { AgentIcon, brandStyle } from './AgentIcon';
+import { ProfileIcon } from './AssistantProfileModal';
 import { accessModeShort } from './WorkspaceManagerModal';
 import {
   clearDraft,
@@ -195,9 +199,83 @@ const shortTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2
 const logTime = new Intl.DateTimeFormat('zh-CN', { timeStyle: 'medium', hour12: false });
 
 function jobTarget(job: AssistantJob, hosts: HostInfo[]) {
-  if (!job.plan || job.plan.kind === 'reply') return;
+  if (!job.plan || job.plan.kind === 'reply' || job.plan.kind === 'swarm') return;
   const hostId = job.plan.hostId;
   return hosts.find((host) => host.hostId === hostId);
+}
+
+const subtaskStatusLabels: Record<SwarmSubtaskState['status'], string> = {
+  pending: '待派发',
+  dispatching: '派发中',
+  running: '执行中',
+  reconnecting: '等待重连',
+  completed: '已完成',
+  failed: '失败',
+  interrupted: '已中断',
+};
+
+function SwarmSubtasksPanel({
+  subtasks,
+  hosts,
+  sessions,
+  onNative,
+  job,
+}: {
+  subtasks: SwarmSubtaskState[];
+  hosts: HostInfo[];
+  sessions: SessionSummary[];
+  onNative: AssistantProps['onNative'];
+  job: AssistantJob;
+}) {
+  const doneCount = subtasks.filter((s) => s.status === 'completed').length;
+  return (
+    <section className="swarm-panel" aria-label="蜂群子任务进度">
+      <div className="swarm-panel-head">
+        <span>蜂群子任务（{doneCount}/{subtasks.length} 完成）</span>
+        <span className="badge accent">并行 subagents</span>
+      </div>
+      <div className="swarm-grid">
+        {subtasks.map((sub) => {
+          const hostName = sub.result?.hostName || hosts.find((h) => h.hostId === sub.plan.hostId)?.name || sub.plan.hostId;
+          const nativeSession = sub.result?.sessionId
+            ? sessions.find((s) => s.sessionId === sub.result?.sessionId)
+            : undefined;
+          return (
+            <div key={sub.subtaskId} className="swarm-subtask-card">
+              <div className="swarm-subtask-head">
+                <strong>{sub.label}</strong>
+                <span className={'badge ' + (sub.status === 'completed' ? 'ok' : sub.status === 'failed' || sub.status === 'interrupted' ? 'danger' : 'accent')}>
+                  {subtaskStatusLabels[sub.status]}
+                </span>
+              </div>
+              <div className="swarm-subtask-meta">
+                <span>{assistantNames[sub.plan.harness]} ({hostName})</span>
+                <span>· {sub.plan.mode === 'native' ? 'APP可见' : '静默后台'}</span>
+                {sub.result?.elapsedMs !== undefined && <span>· {sub.result.elapsedMs} ms</span>}
+              </div>
+              {sub.error && <div className="job-error" style={{ fontSize: 11 }}>{sub.error}</div>}
+              {sub.result?.output && (
+                <details className="swarm-subtask-output">
+                  <summary>查看子任务输出</summary>
+                  <pre>{sub.result.output}</pre>
+                </details>
+              )}
+              {nativeSession && (
+                <button
+                  type="button"
+                  className="session-link"
+                  style={{ marginTop: 6, fontSize: 11 }}
+                  onClick={() => onNative(job, nativeSession)}
+                >
+                  打开原生会话 <ArrowUpRight size={13} />
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
 }
 
 function active(job: AssistantJob) {
@@ -227,9 +305,14 @@ interface AssistantProps {
   onNew: () => void;
   sessions: SessionSummary[];
   groups?: ProjectGroup[];
+  profiles?: AssistantProfile[];
+  activeProfile?: AssistantProfile;
+  onSelectProfile?: (profileId: string) => void;
+  onOpenProfileModal?: (opts?: { editId?: string | null; create?: boolean }) => void;
   assistantMemory?: AssistantMemoryState;
+  scopedMemory?: AssistantMemoryState;
   onOpenMemory?: () => void;
-  onMemoryUpdated?: (memory: AssistantMemoryState) => void;
+  onMemoryUpdated?: (memory: AssistantMemoryState, scope?: string) => void;
   activeProjectId?: string | null;
   onSelectProject?: (id: string | null) => void;
   onOpenWorkspaces?: (opts?: { editId?: string | null; create?: boolean }) => void;
@@ -244,7 +327,7 @@ interface JobApprovalProps {
   onResolve: AssistantProps['onResolve'];
 }
 
-function JobApproval({ job, approval, target, groups = [], connected, onResolve }: JobApprovalProps & { groups?: ProjectGroup[] }) {
+function JobApproval({ job, approval, target, hosts = [], groups = [], connected, onResolve }: JobApprovalProps & { hosts?: HostInfo[]; groups?: ProjectGroup[] }) {
   const [resolving, setResolving] = useState(false);
   const [error, setError] = useState('');
   const plan = job.plan;
@@ -264,6 +347,52 @@ function JobApproval({ job, approval, target, groups = [], connected, onResolve 
   };
 
   const disabled = !connected || resolving || approval?.state !== 'pending';
+  if (plan.kind === 'swarm') {
+    const anyOffline = plan.subtasks.some((st) => !hosts.some((h) => h.hostId === st.hostId && h.online));
+    const hasNative = plan.subtasks.some((st) => st.mode === 'native');
+    return (
+      <section className="approval-sheet">
+        <h3>
+          <ShieldCheck size={18} />
+          确认蜂群执行
+          <span className="badge accent">蜂群编排 · {plan.subtasks.length} 个子任务</span>
+          {hasNative && <span className="badge danger">高风险</span>}
+        </h3>
+        {plan.message && <p className="muted" style={{ margin: '6px 0' }}>{plan.message}</p>}
+        <div className="swarm-approval-list">
+          {plan.subtasks.map((st, idx) => {
+            const h = hosts.find((x) => x.hostId === st.hostId);
+            const g = st.projectGroupId ? groups.find((x) => x.id === st.projectGroupId) : undefined;
+            return (
+              <div key={st.subtaskId} className="swarm-subtask-card">
+                <div className="swarm-subtask-head">
+                  <strong>{idx + 1}. {st.label}</strong>
+                  <span className={'badge ' + (st.mode === 'native' ? 'danger' : 'neutral')}>
+                    {st.mode === 'native' ? 'APP可见' : '静默后台'}
+                  </span>
+                </div>
+                <div className="swarm-subtask-meta">
+                  <span>{assistantNames[st.harness]} ({h?.name ?? st.hostId})</span>
+                  {!h?.online && <span className="job-error">· 离线</span>}
+                  {g && <span>· 项目 {g.name}</span>}
+                </div>
+                <div className="job-text" style={{ fontSize: 12 }}>{st.prompt}</div>
+              </div>
+            );
+          })}
+        </div>
+        {error && <p className="error-banner" role="alert">{error}</p>}
+        <div className="row-gap">
+          <button className="btn primary" disabled={disabled || anyOffline} onClick={() => void decide('approve')}>
+            <Check size={15} />批准并并行派发 {plan.subtasks.length} 个子任务
+          </button>
+          <button className="btn" disabled={disabled} onClick={() => void decide('deny')}>
+            <X size={15} />拒绝
+          </button>
+        </div>
+      </section>
+    );
+  }
   const channelLabel =
     plan.kind === 'train-smoke'
       ? '双学习率/冒烟计算'
@@ -434,6 +563,11 @@ function Inspector({ jobs, job, hosts, groups = [], onSelect, onClose }: {
               <dt>助理 Thinking</dt><dd>{job.thinking ? thinkingOption(job.thinking) : '客户端默认'}</dd>
               {hostName && <><dt>执行设备</dt><dd>{hostName}</dd></>}
               {platform && <><dt>环境</dt><dd>{platformLabel(platform)}</dd></>}
+              {job.plan?.kind === 'swarm' && (
+                <>
+                  <dt>执行方式</dt><dd>蜂群并行 · {job.plan.subtasks.length} 个子任务</dd>
+                </>
+              )}
               {job.plan?.kind === 'agent' && <>
                 <dt>执行通道</dt><dd>{assistantNames[job.plan.harness]} · {job.plan.mode === 'native' ? '原生 ACP' : '后台只读'}</dd>
                 <dt>执行端配置</dt><dd>沿用设备默认模型与 Thinking</dd>
@@ -953,7 +1087,12 @@ export function AssistantView({
   onNew,
   sessions,
   groups = [],
+  profiles = [],
+  activeProfile,
+  onSelectProfile,
+  onOpenProfileModal,
   assistantMemory,
+  scopedMemory,
   onOpenMemory,
   onMemoryUpdated,
   activeProjectId,
@@ -962,11 +1101,25 @@ export function AssistantView({
   onNative,
 }: AssistantProps) {
   const latest = jobs.at(-1);
+  const currentProfile: AssistantProfile = activeProfile ?? profiles[0] ?? {
+    id: DEFAULT_ASSISTANT_PROFILE_ID,
+    name: '通用助理',
+    role: '跨设备统筹与日常协作总助',
+    icon: 'sparkles',
+    maxParallelSubagents: 3,
+    isDefault: true,
+    createdAt: '',
+    updatedAt: '',
+  };
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const profileMenuRef = useRef<HTMLDivElement>(null);
   const storageKey = preferenceKey(hubBaseUrl, hub?.hostId);
   const [prefs, setPrefs] = useState(() => readPreferences(storageKey));
   // An existing conversation takes precedence over settings from another one.
   const [choice, setChoice] = useState<Preferences>({});
-  const [mode, setMode] = useState<AgentMode>(seed ? 'native' : latest?.mode ?? 'auto');
+  const [mode, setMode] = useState<AgentMode>(
+    seed ? 'native' : latest?.mode ?? currentProfile.defaultMode ?? 'auto',
+  );
   const [strictNoTrace, setStrictNoTrace] = useState(false);
   const [cwd, setCwd] = useState(orcaDraft?.cwd ?? seed?.cwd ?? latest?.cwd ?? '');
   const [attachedProjectIds, setAttachedProjectIds] = useState<string[]>(() => {
@@ -974,6 +1127,9 @@ export function AssistantView({
     if (latest?.attachedProjectIds?.length) return latest.attachedProjectIds;
     if (activeProjectId) return [activeProjectId];
     if (latest?.projectGroupId) return [latest.projectGroupId];
+    if (currentProfile.defaultProjectIds?.length) {
+      return currentProfile.defaultProjectIds.filter((id) => groups.some((g) => g.id === id));
+    }
     return [];
   });
   const activeProjectMounted = useRef(false);
@@ -1212,7 +1368,11 @@ export function AssistantView({
   const available = (Object.keys(assistantNames) as AssistantKind[]).filter((id) =>
     hub?.harnesses.some((h) => h.kind === id && h.available),
   );
-  const selected = choice.assistant ?? latest?.assistant ?? prefs.assistant ?? available[0];
+  const profileDefaultHarness =
+    currentProfile.defaultHarness && available.includes(currentProfile.defaultHarness)
+      ? currentProfile.defaultHarness
+      : undefined;
+  const selected = choice.assistant ?? latest?.assistant ?? profileDefaultHarness ?? prefs.assistant ?? available[0];
   const harness = hub?.harnesses.find(h => h.kind === selected && h.available);
   const models = harness?.assistantModels ?? [];
   const lastTurn = jobs.slice().reverse().find(j => j.assistant === selected);
@@ -1280,11 +1440,12 @@ export function AssistantView({
       setModelMenuOpen(false);
       setModeMenuOpen(false);
       setAttachMenuOpen(false);
+      setProfileMenuOpen(false);
     }
   }, [submitting]);
 
   useEffect(() => {
-    if (!modelMenuOpen && !modeMenuOpen && !attachMenuOpen) return;
+    if (!modelMenuOpen && !modeMenuOpen && !attachMenuOpen && !profileMenuOpen) return;
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (modelMenuOpen && modelMenuRef.current && !modelMenuRef.current.contains(target)) {
@@ -1296,12 +1457,16 @@ export function AssistantView({
       if (attachMenuOpen && attachMenuRef.current && !attachMenuRef.current.contains(target)) {
         setAttachMenuOpen(false);
       }
+      if (profileMenuOpen && profileMenuRef.current && !profileMenuRef.current.contains(target)) {
+        setProfileMenuOpen(false);
+      }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setModelMenuOpen(false);
         setModeMenuOpen(false);
         setAttachMenuOpen(false);
+        setProfileMenuOpen(false);
       }
     };
     document.addEventListener('pointerdown', onPointerDown);
@@ -1310,7 +1475,7 @@ export function AssistantView({
       document.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [modelMenuOpen, modeMenuOpen, attachMenuOpen]);
+  }, [modelMenuOpen, modeMenuOpen, attachMenuOpen, profileMenuOpen]);
 
   // A discovery refresh must not silently change what the composer will send.
   useEffect(() => {
@@ -1337,6 +1502,7 @@ export function AssistantView({
       !project && activeAttachedIds?.length === 1 ? activeAttachedIds[0] : undefined;
     const effectiveStrictNoTrace = mode !== 'native' && strictNoTrace ? true : undefined;
     const request = previous && previous.goal === goal && previous.assistant === selected &&
+      previous.profileId === currentProfile.id &&
       previous.model === (model || undefined) && previous.thinking === (thinking || undefined) &&
       previous.mode === mode && previous.strictNoTrace === effectiveStrictNoTrace &&
       previous.cwd === project && previous.projectGroupId === activeGroupId &&
@@ -1345,6 +1511,7 @@ export function AssistantView({
       : {
           goal,
           assistant: selected,
+          profileId: currentProfile.id,
           mode,
           ...(effectiveStrictNoTrace ? { strictNoTrace: true } : {}),
           cwd: project,
@@ -1454,7 +1621,70 @@ export function AssistantView({
     >
       <section className="chat">
         <header className="pane-title">
-          <h1>{navigation.assistant.label}</h1>
+          <div className="profile-switcher-wrap" ref={profileMenuRef}>
+            <button
+              type="button"
+              className="profile-switcher-btn"
+              aria-expanded={profileMenuOpen}
+              aria-label={`切换助理：当前为${currentProfile.name}`}
+              title={currentProfile.role || currentProfile.name}
+              onClick={() => setProfileMenuOpen((v) => !v)}
+            >
+              <ProfileIcon icon={currentProfile.icon} size={15} />
+              <span className="profile-switcher-name">{currentProfile.name}</span>
+              <ChevronDown size={13} aria-hidden="true" />
+            </button>
+            {profileMenuOpen && (
+              <div className="profile-popover" role="menu" aria-label="选择助理领队">
+                <div className="profile-popover-list">
+                  {(profiles.length ? profiles : [currentProfile]).map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      role="menuitem"
+                      className={'profile-popover-item' + (p.id === currentProfile.id ? ' active' : '')}
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        onSelectProfile?.(p.id);
+                      }}
+                    >
+                      <ProfileIcon icon={p.icon} size={15} />
+                      <span className="profile-popover-meta">
+                        <strong>{p.name}</strong>
+                        <small>{p.role || `并发上限 ${p.maxParallelSubagents ?? 3}`}</small>
+                      </span>
+                      {p.id === currentProfile.id && <Check size={14} />}
+                    </button>
+                  ))}
+                </div>
+                {onOpenProfileModal && (
+                  <div className="profile-popover-foot">
+                    <button
+                      type="button"
+                      className="btn ws-small-btn"
+                      style={{ flex: 1 }}
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        onOpenProfileModal({ create: true });
+                      }}
+                    >
+                      <Plus size={13} />新建助理
+                    </button>
+                    <button
+                      type="button"
+                      className="btn ws-small-btn"
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        onOpenProfileModal({ editId: currentProfile.id });
+                      }}
+                    >
+                      <Pencil size={13} />编辑
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
           <div className="session-tabs assistant-pane-tabs">
             <button type="button" aria-pressed={activePanel === 'chat'} onClick={() => setActivePanel('chat')}>
               对话
@@ -1482,9 +1712,13 @@ export function AssistantView({
             >
               <BookMarked size={15} aria-hidden="true" />
               <span className="memory-btn-label">记忆</span>
-              {assistantMemory && (assistantMemory.items.length > 0 || assistantMemory.notes.trim()) && (
+              {((assistantMemory && (assistantMemory.items.length > 0 || assistantMemory.notes.trim())) ||
+                (scopedMemory && (scopedMemory.items.length > 0 || scopedMemory.notes.trim()))) && (
                 <span className="ws-rail-count">
-                  {assistantMemory.items.length + (assistantMemory.notes.trim() ? 1 : 0)}
+                  {(assistantMemory ? assistantMemory.items.length + (assistantMemory.notes.trim() ? 1 : 0) : 0) +
+                    (scopedMemory && !currentProfile.isDefault
+                      ? scopedMemory.items.length + (scopedMemory.notes.trim() ? 1 : 0)
+                      : 0)}
                 </span>
               )}
             </button>
@@ -1493,9 +1727,13 @@ export function AssistantView({
             onNew();
             setActivePanel('chat');
             setDraft('');
-            setMode('auto');
+            setMode(currentProfile.defaultMode ?? 'auto');
             setCwd('');
-            setAttachedProjectIds(activeProjectId ? [activeProjectId] : []);
+            setAttachedProjectIds(
+              activeProjectId
+                ? [activeProjectId]
+                : (currentProfile.defaultProjectIds ?? []).filter((id) => groups.some((g) => g.id === id)),
+            );
             setReferencedSessions([]);
             setContinueSession(null);
             setCustomPathOpen(false);
@@ -1753,12 +1991,18 @@ export function AssistantView({
               )}
               {!latest ? (
                 <div className="new-chat">
-                  <AssistantIcon className="assistant-avatar" size={42} aria-hidden="true" />
-                  <h2>想让助理做什么？</h2>
+                  <ProfileIcon icon={currentProfile.icon} size={42} className="assistant-avatar" />
+                  <h2>{currentProfile.isDefault ? '想让助理做什么？' : currentProfile.name}</h2>
+                  {currentProfile.role && <p className="muted" style={{ marginTop: -4 }}>{currentProfile.role}</p>}
                   {!connected ? <p>正在连接 Hub…</p>
                     : !selected ? <p>主控机暂无可用助理，请检查设备上的 Agent 配置。</p>
                     : <div className="suggestions">
                         <button onClick={() => suggest('查看当前在线的设备和可用的 Agent')}>查看在线设备与 Agent</button>
+                        {hosts.filter((h) => h.online && h.mode !== 'hub-only').length >= 2 && (
+                          <button onClick={() => suggest('请作为蜂群领队，并行派发子任务分别检查各在线设备的可用状态，然后汇总给我')}>
+                            并行检查多台在线设备
+                          </button>
+                        )}
                         {trainingHost && (
                           <button onClick={() => suggest('让 ' + trainingHost.name + ' 跑一轮简单的神经网络训练')}>
                             让 {trainingHost.name} 跑一轮训练
@@ -1826,6 +2070,7 @@ export function AssistantView({
                                   setEditingJobId(null);
                                   await onSubmit({
                                     requestId: newRequestId(),
+                                    profileId: currentProfile.id,
                                     ...(res.jobs.length > 0 ? { threadId: job.threadId } : {}),
                                     goal: editedGoal.trim(),
                                     assistant: selected,
@@ -1856,6 +2101,7 @@ export function AssistantView({
                                 try {
                                   const res = await api.forkAssistantThread({
                                     sourceThreadId: job.threadId,
+                                    profileId: currentProfile.id,
                                     beforeJobId: job.id,
                                     goal: editedGoal.trim(),
                                     assistant: selected,
@@ -1890,11 +2136,12 @@ export function AssistantView({
                             type="button"
                             className="turn-action-btn"
                             disabled={!canMutateTurn}
-                            title="将本轮要点存入跨会话全局记忆"
+                            title={currentProfile.isDefault ? '将本轮要点存入全局记忆' : `将本轮要点存入「${currentProfile.name}」专属记忆`}
                             onClick={async () => {
                               if (!api) return;
                               const snippet = (job.summary || job.goal).replace(/\s+/g, ' ').trim().slice(0, 220);
                               if (!snippet) return;
+                              const memScope = currentProfile.isDefault ? 'global' : currentProfile.id;
                               setTurnBusyId(job.id);
                               setError('');
                               try {
@@ -1902,8 +2149,9 @@ export function AssistantView({
                                   action: 'add_item',
                                   category: 'fact',
                                   content: snippet,
+                                  scope: memScope,
                                 });
-                                onMemoryUpdated?.(res.memory);
+                                onMemoryUpdated?.(res.memory, memScope);
                                 setRememberedJobId(job.id);
                                 setTimeout(() => setRememberedJobId((cur) => (cur === job.id ? null : cur)), 2000);
                               } catch (err) {
@@ -1978,6 +2226,7 @@ export function AssistantView({
                                   await onSubmit({
                                     goal: job.goal,
                                     assistant: selected,
+                                    profileId: currentProfile.id,
                                     mode,
                                     ...(effectiveStrictNoTrace ? { strictNoTrace: true } : {}),
                                     cwd: retryProject,
@@ -2048,11 +2297,12 @@ export function AssistantView({
                       )}
                       {(() => {
                         const execHarness: AssistantKind = job.plan?.kind === 'agent' ? job.plan.harness : job.assistant;
-                        const execHostId = job.plan && job.plan.kind !== 'reply' ? job.plan.hostId : hub?.hostId;
-                        const execHostName =
-                          (execHostId ? hosts.find((h) => h.hostId === execHostId)?.name : undefined) ??
-                          job.result?.hostName ??
-                          hub?.name;
+                        const execHostId = job.plan && job.plan.kind !== 'reply' && job.plan.kind !== 'swarm' ? job.plan.hostId : hub?.hostId;
+                        const execHostName = job.plan?.kind === 'swarm'
+                          ? `蜂群 · ${job.plan.subtasks.length} 路`
+                          : (execHostId ? hosts.find((h) => h.hostId === execHostId)?.name : undefined) ??
+                            job.result?.hostName ??
+                            hub?.name;
                         return (
                           <header className="reply-head">
                             <AgentIcon harness={execHarness} model={job.model} size={30} />
@@ -2072,12 +2322,22 @@ export function AssistantView({
                       })()}
                       <div className="reply-body" aria-live="polite">
                         <JobReply job={job} />
+                        {job.subtasks?.length ? (
+                          <SwarmSubtasksPanel
+                            subtasks={job.subtasks}
+                            hosts={hosts}
+                            sessions={sessions}
+                            onNative={onNative}
+                            job={job}
+                          />
+                        ) : null}
                         <NativeJobLink job={job} sessions={sessions} approvals={approvals} onNative={onNative} />
                         {job.status === 'awaiting_approval' && (
                           <JobApproval
                             job={job}
                             approval={approvals.find((a) => a.id === job.approvalId)}
                             target={jobTarget(job, hosts)}
+                            hosts={hosts}
                             groups={groups}
                             onResolve={onResolve}
                             connected={connected}

@@ -61,8 +61,10 @@ export function ApprovalsView({ approvals, jobs, hosts, connected, onResolve }: 
       ) : (
         pending.map((apr) => {
           const plan = jobs.find((job) => job.approvalId === apr.id)?.plan;
-          const target = plan && plan.kind !== 'reply' ? plan.hostId : apr.address.hostId;
-          const offline = !hosts.some((host) => host.hostId === target && host.online);
+          const offline = plan?.kind === 'swarm'
+            ? plan.subtasks.some((st) => !hosts.some((host) => host.hostId === st.hostId && host.online))
+            : !hosts.some((host) => host.hostId === (plan && plan.kind !== 'reply' ? plan.hostId : apr.address.hostId) && host.online);
+          const profileName = apr.boundMeta?.profileName;
           const expiredByClock = Boolean(apr.expiresAt && Date.now() >= Date.parse(apr.expiresAt));
           const busy = resolvingId === apr.id;
 
@@ -71,6 +73,9 @@ export function ApprovalsView({ approvals, jobs, hosts, connected, onResolve }: 
               <div className="card-header">
                 <div className="row-gap">
                   <span className="title-sm">{apr.title}</span>
+                  {profileName && (
+                    <span className="badge neutral">{profileName}</span>
+                  )}
                   {apr.scopeKind && (
                     <span className="badge accent">{scopeKindLabels[apr.scopeKind]}</span>
                   )}

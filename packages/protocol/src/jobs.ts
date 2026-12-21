@@ -26,21 +26,96 @@ export interface AssistantMemoryState {
   updatedAt: string;
 }
 
+export const DEFAULT_ASSISTANT_PROFILE_ID = 'default';
+export type AssistantProfileIcon = 'sparkles' | 'code' | 'compass' | 'layers' | 'bot' | 'flask';
+
+export interface AssistantProfile {
+  id: string;
+  name: string;
+  role?: string;
+  icon?: AssistantProfileIcon;
+  systemPrompt?: string;
+  defaultHarness?: AssistantKind;
+  defaultModel?: string;
+  defaultThinking?: string;
+  defaultMode?: AgentMode;
+  defaultProjectIds?: string[];
+  maxParallelSubagents?: number;
+  /** Extension hook for Phase B multimodal/tool plugins (e.g. 'local_asr'). */
+  enabledTools?: string[];
+  isDefault?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type EditAssistantProfileInput =
+  | {
+      action: 'save';
+      id?: string;
+      name: string;
+      role?: string;
+      icon?: AssistantProfileIcon;
+      systemPrompt?: string;
+      defaultHarness?: AssistantKind;
+      defaultModel?: string;
+      defaultThinking?: string;
+      defaultMode?: AgentMode;
+      defaultProjectIds?: string[];
+      maxParallelSubagents?: number;
+      enabledTools?: string[];
+    }
+  | { action: 'delete'; id: string };
+
 export type EditAssistantMemoryInput =
-  | { action: 'save_notes'; notes: string }
-  | { action: 'add_item'; content: string; category?: AssistantMemoryCategory }
-  | { action: 'remove_item'; id: string };
+  | { action: 'save_notes'; notes: string; scope?: string }
+  | { action: 'add_item'; content: string; category?: AssistantMemoryCategory; scope?: string }
+  | { action: 'remove_item'; id: string; scope?: string };
+
+export interface SwarmSubtaskPlan {
+  subtaskId: string;
+  label: string;
+  hostId: string;
+  harness: AssistantKind;
+  prompt: string;
+  mode?: 'native' | 'background';
+  cwd?: string;
+  projectGroupId?: string;
+  externalSessionId?: string;
+  accessMode?: ProjectAccessMode;
+}
+
+export type SwarmSubtaskStatus =
+  | 'pending'
+  | 'dispatching'
+  | 'running'
+  | 'reconnecting'
+  | 'completed'
+  | 'failed'
+  | 'interrupted';
+
+export interface SwarmSubtaskState {
+  subtaskId: string;
+  executionId: string;
+  label: string;
+  plan: Extract<AssistantPlan, { kind: 'agent' }>;
+  status: SwarmSubtaskStatus;
+  result?: JobResult;
+  error?: string;
+  updatedAt: string;
+}
 
 export type AssistantPlan =
   | { kind: 'reply'; message: string }
   | { kind: 'train-smoke'; hostId: string; message: string }
   | { kind: 'agent'; hostId: string; harness: AssistantKind; prompt: string; message: string;
       mode?: 'native' | 'background'; cwd?: string; projectGroupId?: string;
-      externalSessionId?: string; accessMode?: ProjectAccessMode };
+      externalSessionId?: string; accessMode?: ProjectAccessMode }
+  | { kind: 'swarm'; message: string; subtasks: SwarmSubtaskPlan[]; synthesize?: boolean };
 
 export interface SubmitJobInput {
   requestId: string;
   threadId?: string;
+  profileId?: string;
   goal: string;
   assistant: AssistantKind;
   /** Overrides for the hub planner only. Absent values keep the CLI defaults. */
@@ -57,6 +132,7 @@ export interface SubmitJobInput {
 
 export interface ForkAssistantThreadInput {
   sourceThreadId: string;
+  profileId?: string;
   upToJobId?: string;
   beforeJobId?: string;
   branchLabel?: string;
@@ -101,6 +177,7 @@ export interface AssistantJob extends SubmitJobInput {
   threadId: string;
   status: JobStatus;
   plan?: AssistantPlan;
+  subtasks?: SwarmSubtaskState[];
   approvalId?: string;
   result?: JobResult;
   summary?: string;
@@ -113,10 +190,12 @@ export interface AssistantJob extends SubmitJobInput {
   updatedAt: string;
 }
 
+export type SingleDispatchPlan = Exclude<AssistantPlan, { kind: 'reply' | 'swarm' }>;
+
 // The worker only receives its approved step, never the rest of the conversation.
 export interface JobDispatch {
   id: string;
-  plan: Exclude<AssistantPlan, { kind: 'reply' }>;
+  plan: SingleDispatchPlan;
 }
 
 export interface JobExecution extends JobDispatch {

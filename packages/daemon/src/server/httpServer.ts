@@ -17,6 +17,7 @@ import type {
   SubmitJobInput,
   AssistantJob,
   EditAssistantMemoryInput,
+  EditAssistantProfileInput,
   BotRequest, SuggestionRequest, EditSuggestion, NativeRequest, ProjectRequest, EditProjectGroup, BridgeSessionsRequest,
   OrcaBindingRequest,
   PatchPreviewRequest,
@@ -46,6 +47,7 @@ export interface HttpApiDeps {
   bridgeSessions: (input: BridgeSessionsRequest) => Promise<unknown>;
   editProjectGroup: (input: EditProjectGroup) => unknown;
   editAssistantMemory?: (input: EditAssistantMemoryInput) => unknown;
+  editAssistantProfile?: (input: EditAssistantProfileInput) => unknown;
   native: (input: NativeRequest) => Promise<unknown>;
   createSession: (input: CreateSessionInput) => Promise<unknown>;
   sendPrompt: (sessionId: string, prompt: string, requestId?: string, leaseToken?: string) => Promise<unknown>;
@@ -485,16 +487,30 @@ export function createHttpServer(deps: HttpApiDeps): http.Server {
           }
           return;
         }
+        if (method === 'GET' && pathname === '/api/assistants') {
+          sendJson(res, 200, { profiles: deps.store.listAssistantProfiles() }, req, strictOrigin);
+          return;
+        }
+        if (method === 'POST' && pathname === '/api/assistants') {
+          const input = await readJsonBody<EditAssistantProfileInput>(req);
+          const result = deps.editAssistantProfile
+            ? deps.editAssistantProfile(input)
+            : deps.store.editAssistantProfile(input);
+          sendJson(res, 200, result, req, strictOrigin);
+          return;
+        }
         if (method === 'GET' && pathname === '/api/assistant-memory') {
-          sendJson(res, 200, { memory: deps.store.getAssistantMemory() }, req, strictOrigin);
+          const scope = url.searchParams.get('scope') || 'global';
+          sendJson(res, 200, { memory: deps.store.getAssistantMemory(scope), scope }, req, strictOrigin);
           return;
         }
         if (method === 'POST' && pathname === '/api/assistant-memory') {
           const input = await readJsonBody<EditAssistantMemoryInput>(req);
+          const scope = typeof input.scope === 'string' && input.scope.trim() ? input.scope.trim() : 'global';
           const memory = deps.editAssistantMemory
             ? deps.editAssistantMemory(input)
             : deps.store.editAssistantMemory(input);
-          sendJson(res, 200, { memory }, req, strictOrigin);
+          sendJson(res, 200, { memory, scope }, req, strictOrigin);
           return;
         }
         if (method === 'POST' && pathname === '/api/jobs') {

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  AntigravityBinding,
-  AntigravityThreadState,
-  ApprovalRequest,
-  AssistantJob,
-  AssistantMemoryState,
-  ClientInboundFrame,
+import {
+  DEFAULT_ASSISTANT_PROFILE_ID,
+  type AntigravityBinding,
+  type AntigravityThreadState,
+  type ApprovalRequest,
+  type AssistantJob,
+  type AssistantMemoryState,
+  type AssistantProfile,
+  type ClientInboundFrame,
   CollabTask,
   CollabWorkflowPresetInput,
   CreateSessionInput,
@@ -39,6 +41,7 @@ import { HostBar, HostDetail, navigation, type TabKey } from './components/HostB
 import { AssistantView } from './components/AssistantView';
 import { ConnectModal } from './components/ConnectModal';
 import { AssistantMemoryModal } from './components/AssistantMemoryModal';
+import { AssistantProfileModal, ProfileIcon } from './components/AssistantProfileModal';
 import { WorkspaceManagerModal, accessModeShort } from './components/WorkspaceManagerModal';
 import { BotLinks } from './components/BotPanel';
 import { ProjectSessions } from './components/ProjectSessions';
@@ -113,6 +116,20 @@ function Workspace({
     items: [],
     updatedAt: '',
   });
+  const [assistantProfiles, setAssistantProfiles] = useState<AssistantProfile[]>([]);
+  const [assistantScopedMemories, setAssistantScopedMemories] = useState<Record<string, AssistantMemoryState>>({});
+  const [activeProfileId, setActiveProfileId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('multiharness.activeProfileId') || DEFAULT_ASSISTANT_PROFILE_ID;
+    } catch {
+      return DEFAULT_ASSISTANT_PROFILE_ID;
+    }
+  });
+  const [profileModal, setProfileModal] = useState<{
+    open: boolean;
+    editId?: string | null;
+    create?: boolean;
+  }>({ open: false });
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [workspaceModal, setWorkspaceModal] = useState<{
     open: boolean;
@@ -173,8 +190,14 @@ function Workspace({
               : current,
           );
           setGroups(frame.snapshot.projectGroups ?? []);
+          if (frame.snapshot.assistantProfiles?.length) {
+            setAssistantProfiles(frame.snapshot.assistantProfiles);
+          }
           if (frame.snapshot.assistantMemory) {
             setAssistantMemory(frame.snapshot.assistantMemory);
+          }
+          if (frame.snapshot.assistantScopedMemories) {
+            setAssistantScopedMemories(frame.snapshot.assistantScopedMemories);
           }
           setBots(frame.snapshot.bots ?? []);
           setSaved(frame.snapshot.savedSuggestions ?? []);
@@ -192,8 +215,18 @@ function Workspace({
         case 'project_groups':
           setGroups(frame.groups);
           break;
+        case 'assistant_profiles':
+          setAssistantProfiles(frame.profiles);
+          setActiveProfileId((cur) =>
+            frame.profiles.some((p) => p.id === cur) ? cur : DEFAULT_ASSISTANT_PROFILE_ID,
+          );
+          break;
         case 'assistant_memory':
-          setAssistantMemory(frame.memory);
+          if (frame.scope && frame.scope !== 'global') {
+            setAssistantScopedMemories((prev) => ({ ...prev, [frame.scope!]: frame.memory }));
+          } else {
+            setAssistantMemory(frame.memory);
+          }
           break;
         case 'saved_suggestions':
           setSaved(frame.items);
@@ -335,19 +368,53 @@ function Workspace({
   }, [activeProjectId, groups]);
 
   useEffect(() => {
-    if (!deviceId && !showConnectModal && !showMemoryModal && !workspaceModal.open && !showNav) return;
+    try {
+      localStorage.setItem('multiharness.activeProfileId', activeProfileId);
+    } catch {
+      // Ignore storage errors.
+    }
+  }, [activeProfileId]);
+
+  const effectiveProfiles: AssistantProfile[] = useMemo(() => {
+    if (assistantProfiles.length > 0) return assistantProfiles;
+    return [{
+      id: DEFAULT_ASSISTANT_PROFILE_ID,
+      name: '通用助理',
+      role: '跨设备统筹与日常协作总助',
+      icon: 'sparkles',
+      maxParallelSubagents: 3,
+      isDefault: true,
+      createdAt: '',
+      updatedAt: '',
+    }];
+  }, [assistantProfiles]);
+
+  const activeProfile =
+    effectiveProfiles.find((p) => p.id === activeProfileId) ?? effectiveProfiles[0];
+
+  const handleMemoryUpdated = useCallback((memory: AssistantMemoryState, scope?: string) => {
+    if (scope && scope !== 'global') {
+      setAssistantScopedMemories((prev) => ({ ...prev, [scope]: memory }));
+    } else {
+      setAssistantMemory(memory);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!deviceId && !showConnectModal && !showMemoryModal && !workspaceModal.open && !profileModal.open && !showNav) return;
     const close = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setDeviceId(null);
         setShowConnectModal(false);
         setShowMemoryModal(false);
         setWorkspaceModal({ open: false });
+        setProfileModal({ open: false });
         setShowNav(false);
       }
     };
     window.addEventListener('keydown', close);
     return () => window.removeEventListener('keydown', close);
-  }, [deviceId, showConnectModal, showMemoryModal, workspaceModal.open, showNav]);
+  }, [deviceId, showConnectModal, showMemoryModal, workspaceModal.open, profileModal.open, showNav]);
 
   useEffect(() => {
     if (!activeSessionId) return;
@@ -384,6 +451,20 @@ function Workspace({
     );
   }, [jobs]);
   const current = threads.find((turns) => turns[0].threadId === threadId) ?? [];
+
+  const selectProfile = useCallback((id: string) => {
+    setActiveProfileId(id);
+    setTab('assistant');
+    setSeed(undefined);
+    setRetractedComposer(null);
+    setOrcaDraft(null);
+    setActiveProjectId(null);
+    const matched = threads
+      .filter((turns) => (turns[0].profileId ?? DEFAULT_ASSISTANT_PROFILE_ID) === id)
+      .sort((a, b) => b[b.length - 1].updatedAt.localeCompare(a[a.length - 1].updatedAt));
+    setThreadId(matched[0]?.[0].threadId ?? null);
+    setShowNav(false);
+  }, [threads]);
 
   const navigate = (next: TabKey) => {
     setTab(next);
@@ -487,23 +568,78 @@ function Workspace({
         {tab === 'sessions' ? (
           <div ref={setProjectRail} />
         ) : (() => {
+          const threadProfileId = (turns: AssistantJob[]) =>
+            turns[0]?.profileId ?? DEFAULT_ASSISTANT_PROFILE_ID;
+          const profileThreads = threads.filter((turns) => threadProfileId(turns) === activeProfile.id);
           const threadMatchesProject = (turns: AssistantJob[], gid: string) =>
             turns.some(
               (j) =>
                 j.projectGroupId === gid ||
                 j.attachedProjectIds?.includes(gid) ||
-                (j.plan?.kind === 'agent' && j.plan.projectGroupId === gid),
+                (j.plan?.kind === 'agent' && j.plan.projectGroupId === gid) ||
+                (j.plan?.kind === 'swarm' && j.plan.subtasks.some((st) => st.projectGroupId === gid)),
             );
           const activeProject = activeProjectId
             ? groups.find((g) => g.id === activeProjectId)
             : undefined;
           const filteredThreads = activeProject
-            ? threads.filter((turns) => threadMatchesProject(turns, activeProject.id))
-            : threads;
+            ? profileThreads.filter((turns) => threadMatchesProject(turns, activeProject.id))
+            : profileThreads;
           const countForProject = (gid: string) =>
-            threads.filter((turns) => threadMatchesProject(turns, gid)).length;
+            profileThreads.filter((turns) => threadMatchesProject(turns, gid)).length;
+          const countForProfile = (pid: string) =>
+            threads.filter((turns) => threadProfileId(turns) === pid).length;
           return (
             <>
+              <section className="rail-group assistants-rail">
+                <div className="rail-group-head">
+                  <h2>助理</h2>
+                  <div className="rail-head-actions">
+                    <button
+                      type="button"
+                      className="rail-mini-btn"
+                      title="新建专属助理（蜂群领队）"
+                      aria-label="新建助理"
+                      onClick={() => {
+                        setProfileModal({ open: true, create: true });
+                        setShowNav(false);
+                      }}
+                    >
+                      <Plus size={14} />
+                    </button>
+                  </div>
+                </div>
+                {effectiveProfiles.map((p) => {
+                  const pCount = countForProfile(p.id);
+                  return (
+                    <div key={p.id} className="project-rail-row">
+                      <button
+                        type="button"
+                        className="project-rail-main"
+                        title={p.role || p.name}
+                        aria-current={tab === 'assistant' && activeProfile.id === p.id ? 'true' : undefined}
+                        onClick={() => selectProfile(p.id)}
+                      >
+                        <ProfileIcon icon={p.icon} size={15} className="project-rail-icon" />
+                        <span className="project-rail-name">{p.name}</span>
+                        {pCount > 0 && <span className="ws-rail-count">{pCount}</span>}
+                      </button>
+                      <button
+                        type="button"
+                        className="project-rail-edit"
+                        aria-label={`编辑助理 ${p.name}`}
+                        title="编辑角色规则、默认项目与并发上限"
+                        onClick={() => {
+                          setProfileModal({ open: true, editId: p.id });
+                          setShowNav(false);
+                        }}
+                      >
+                        <Pencil size={13} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </section>
               <section className="rail-group projects-rail">
                 <div className="rail-group-head">
                   <h2>项目</h2>
@@ -543,7 +679,7 @@ function Workspace({
                   }}
                 >
                   <span>全部对话</span>
-                  <span className="ws-rail-count">{threads.length}</span>
+                  <span className="ws-rail-count">{profileThreads.length}</span>
                 </button>
                 {groups.length === 0 ? (
                   <button
@@ -574,7 +710,7 @@ function Workspace({
                             setSeed(undefined);
                             setRetractedComposer(null);
                             setOrcaDraft(null);
-                            const matching = threads
+                            const matching = profileThreads
                               .filter((turns) => threadMatchesProject(turns, g.id))
                               .sort((a, b) =>
                                 b[b.length - 1].updatedAt.localeCompare(a[a.length - 1].updatedAt),
@@ -609,7 +745,13 @@ function Workspace({
                 )}
               </section>
               <section className="rail-group history">
-                <h2>{activeProject ? `项目对话 · ${activeProject.name}` : '最近对话'}</h2>
+                <h2>
+                  {activeProject
+                    ? `对话 · ${activeProject.name}`
+                    : activeProfile.isDefault
+                      ? '最近对话'
+                      : `${activeProfile.name} · 对话`}
+                </h2>
                 {!filteredThreads.length && (
                   <p className="rail-note">
                     {activeProject ? '该项目暂无对话，直接在右侧开始提问' : '暂无对话'}
@@ -645,7 +787,7 @@ function Workspace({
       <main className="main-area">
         {tab === 'assistant' ? (
           <AssistantView
-            key={JSON.stringify([hubHostId, threadId ?? 'new'])}
+            key={JSON.stringify([hubHostId, activeProfile.id, threadId ?? 'new'])}
             seed={threadId === null ? seed : undefined}
             retractedComposer={threadId === null ? retractedComposer : null}
             onConsumeRetracted={() => setRetractedComposer(null)}
@@ -667,9 +809,14 @@ function Workspace({
             experiments={experiments}
             sessions={sessions}
             groups={groups}
+            profiles={effectiveProfiles}
+            activeProfile={activeProfile}
+            onSelectProfile={selectProfile}
+            onOpenProfileModal={(opts) => setProfileModal({ open: true, ...opts })}
             assistantMemory={assistantMemory}
+            scopedMemory={assistantScopedMemories[activeProfile.id]}
             onOpenMemory={() => setShowMemoryModal(true)}
-            onMemoryUpdated={setAssistantMemory}
+            onMemoryUpdated={handleMemoryUpdated}
             activeProjectId={activeProjectId}
             onSelectProject={setActiveProjectId}
             onOpenWorkspaces={(opts) => setWorkspaceModal({ open: true, ...opts })}
@@ -844,8 +991,26 @@ function Workspace({
         <AssistantMemoryModal
           api={api}
           memory={assistantMemory}
-          onMemoryUpdated={setAssistantMemory}
+          activeProfile={activeProfile}
+          scopedMemory={assistantScopedMemories[activeProfile.id]}
+          onMemoryUpdated={handleMemoryUpdated}
           onClose={() => setShowMemoryModal(false)}
+        />
+      )}
+      {profileModal.open && (
+        <AssistantProfileModal
+          api={api}
+          profile={
+            profileModal.create
+              ? null
+              : effectiveProfiles.find((p) => p.id === profileModal.editId) ?? null
+          }
+          groups={groups}
+          onProfilesUpdated={(profiles, selectedId) => {
+            setAssistantProfiles(profiles);
+            if (selectedId) selectProfile(selectedId);
+          }}
+          onClose={() => setProfileModal({ open: false })}
         />
       )}
       {workspaceModal.open && (
