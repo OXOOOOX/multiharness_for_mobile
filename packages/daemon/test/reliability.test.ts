@@ -332,9 +332,31 @@ test('permission policy helpers classify read-only, workspace-scoped, and catast
     ),
     true,
   );
+  assert.equal(
+    isSafeReadOnlyCommand(
+      'Git ls-files',
+      JSON.stringify({ command: 'git --no-optional-locks ls-files -- packages', cwd: 'C:\\work\\repo' }),
+    ),
+    true,
+  );
+  assert.equal(
+    isSafeReadOnlyCommand(
+      'PowerShell placeholder',
+      JSON.stringify({ command: "Get-Content -LiteralPath 'a.toml'; Write-Host '<CODEX_HOME>'", cwd: 'C:\\work\\repo' }),
+    ),
+    true,
+  );
   // Reject mutations, redirects, downloads, diffs
   assert.equal(
     isSafeReadOnlyCommand('Write', JSON.stringify({ command: 'echo hi > out.txt', cwd: 'C:\\work\\chat' })),
+    false,
+  );
+  assert.equal(
+    isSafeReadOnlyCommand('OutFile', JSON.stringify({ command: 'Get-Content a.txt | Out-File b.txt', cwd: 'C:\\work\\chat' })),
+    false,
+  );
+  assert.equal(
+    isSafeReadOnlyCommand('GitCheckout', JSON.stringify({ command: 'git checkout main', cwd: 'C:\\work\\repo' })),
     false,
   );
   assert.equal(

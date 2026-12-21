@@ -18,6 +18,7 @@ import {
   type ProjectGroup,
   type ReferencedSessionRef,
   type ResolveApprovalInput,
+  type SessionEvent,
   type SessionSummary,
   type SubmitExperimentInput,
   type SubmitJobInput,
@@ -214,19 +215,48 @@ const subtaskStatusLabels: Record<SwarmSubtaskState['status'], string> = {
   interrupted: '已中断',
 };
 
+function formatIdleDuration(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return `${sec} 秒`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return rem ? `${min} 分 ${rem} 秒` : `${min} 分钟`;
+}
+
+function shortToolLabel(name: string): string {
+  const trimmed = name.replace(/\s+/g, ' ').trim();
+  return trimmed.length > 48 ? trimmed.slice(0, 48) + '…' : trimmed;
+}
+
 function SwarmSubtasksPanel({
   subtasks,
   hosts,
   sessions,
+  approvals,
+  eventsBySession,
   onNative,
+  onAbortSession,
   job,
 }: {
   subtasks: SwarmSubtaskState[];
   hosts: HostInfo[];
   sessions: SessionSummary[];
+  approvals: ApprovalRequest[];
+  eventsBySession?: Record<string, SessionEvent[]>;
   onNative: AssistantProps['onNative'];
+  onAbortSession?: (sessionId: string) => Promise<void>;
   job: AssistantJob;
 }) {
+  const hasActive = subtasks.some((s) => ['dispatching', 'running', 'reconnecting'].includes(s.status));
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [abortingId, setAbortingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!hasActive) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 5000);
+    return () => window.clearInterval(timer);
+  }, [hasActive]);
+
   const doneCount = subtasks.filter((s) => s.status === 'completed').length;
   return (
     <section className="swarm-panel" aria-label="蜂群子任务进度">
@@ -237,9 +267,62 @@ function SwarmSubtasksPanel({
       <div className="swarm-grid">
         {subtasks.map((sub) => {
           const hostName = sub.result?.hostName || hosts.find((h) => h.hostId === sub.plan.hostId)?.name || sub.plan.hostId;
-          const nativeSession = sub.result?.sessionId
-            ? sessions.find((s) => s.sessionId === sub.result?.sessionId)
-            : undefined;
+          const linkedSession =
+            (sub.result?.sessionId ? sessions.find((s) => s.sessionId === sub.result?.sessionId) : undefined) ??
+            sessions.find((s) => s.taskId === sub.executionId);
+          const isSubActive = ['dispatching', 'running', 'reconnecting'].includes(sub.status);
+          const events = linkedSession ? (eventsBySession?.[linkedSession.sessionId] ?? []) : [];
+          const pendingCount = linkedSession
+            ? approvals.filter((a) => a.state === 'pending' && a.sessionId === linkedSession.sessionId).length
+            : 0;
+          const lastEvent = events.at(-1);
+          const lastActiveIso = lastEvent?.ts ?? linkedSession?.updatedAt ?? sub.updatedAt;
+          const idleMs = Math.max(0, nowMs - (Date.parse(lastActiveIso) || nowMs));
+          const isStale = isSubActive && pendingCount === 0 && idleMs >= 120_000;
+
+          let phaseText = subtaskStatusLabels[sub.status];
+          if (isSubActive) {
+            if (pendingCount > 0) {
+              phaseText = `等待审批（${pendingCount}）`;
+            } else if (lastEvent) {
+              const resolvedCalls = new Set(
+                events.filter((e) => e.type === 'tool_result').map((e) => e.callId),
+              );
+              const pendingCall = [...events]
+                .reverse()
+                .find((e): e is Extract<SessionEvent, { type: 'tool_call' }> =>
+                  e.type === 'tool_call' && !resolvedCalls.has(e.callId),
+                );
+              if (pendingCall && lastEvent.type !== 'chunk') {
+                phaseText = `调用工具：${shortToolLabel(pendingCall.toolName)}`;
+              } else if (lastEvent.type === 'tool_result') {
+                phaseText = `工具返回：${shortToolLabel(lastEvent.toolName)}（${lastEvent.ok ? '成功' : '失败'}）`;
+              } else if (lastEvent.type === 'chunk') {
+                phaseText = `正在输出（${events.length} 条流事件）`;
+              } else if (lastEvent.type === 'tool_call') {
+                phaseText = `调用工具：${shortToolLabel(lastEvent.toolName)}`;
+              }
+            }
+          }
+
+          const previewText = isSubActive
+            ? events
+                .filter((e): e is Extract<SessionEvent, { type: 'chunk' }> => e.type === 'chunk' && e.role === 'assistant')
+                .slice(-60)
+                .map((e) => e.text)
+                .join('')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(-140)
+            : '';
+
+          const canAbort = Boolean(
+            isSubActive &&
+              linkedSession &&
+              onAbortSession &&
+              ['running', 'awaiting_approval'].includes(linkedSession.status),
+          );
+
           return (
             <div key={sub.subtaskId} className="swarm-subtask-card">
               <div className="swarm-subtask-head">
@@ -253,6 +336,21 @@ function SwarmSubtasksPanel({
                 <span>· {sub.plan.mode === 'native' ? 'APP可见' : '静默后台'}</span>
                 {sub.result?.elapsedMs !== undefined && <span>· {sub.result.elapsedMs} ms</span>}
               </div>
+              {isSubActive && (
+                <div className="swarm-live-brief" aria-live="polite">
+                  <div className="swarm-live-phase">
+                    <span>{phaseText}</span>
+                    <span className={isStale ? 'swarm-live-stale' : 'muted'}>
+                      {isStale ? `⚠ 静默 ${formatIdleDuration(idleMs)}` : `活跃于 ${formatIdleDuration(idleMs)} 前`}
+                    </span>
+                  </div>
+                  {previewText && (
+                    <div className="swarm-live-preview" title={previewText}>
+                      …{previewText}
+                    </div>
+                  )}
+                </div>
+              )}
               {sub.error && <div className="job-error" style={{ fontSize: 11 }}>{sub.error}</div>}
               {sub.result?.output && (
                 <details className="swarm-subtask-output">
@@ -260,15 +358,38 @@ function SwarmSubtasksPanel({
                   <pre>{sub.result.output}</pre>
                 </details>
               )}
-              {nativeSession && (
-                <button
-                  type="button"
-                  className="session-link"
-                  style={{ marginTop: 6, fontSize: 11 }}
-                  onClick={() => onNative(job, nativeSession)}
-                >
-                  打开原生会话 <ArrowUpRight size={13} />
-                </button>
+              {(linkedSession || canAbort) && (
+                <div className="swarm-subtask-actions">
+                  {linkedSession && (
+                    <button
+                      type="button"
+                      className="session-link"
+                      style={{ marginTop: 0, fontSize: 11 }}
+                      onClick={() => onNative(job, linkedSession)}
+                    >
+                      {isSubActive ? '查看实时会话' : '打开原生会话'} <ArrowUpRight size={13} />
+                    </button>
+                  )}
+                  {canAbort && linkedSession && (
+                    <button
+                      type="button"
+                      className="btn ws-small-btn"
+                      style={{ minHeight: 24, padding: '2px 8px', fontSize: 11 }}
+                      disabled={abortingId === linkedSession.sessionId}
+                      onClick={async () => {
+                        setAbortingId(linkedSession.sessionId);
+                        try {
+                          await onAbortSession!(linkedSession.sessionId);
+                        } finally {
+                          setAbortingId(null);
+                        }
+                      }}
+                    >
+                      <Square size={10} />
+                      <span>{abortingId === linkedSession.sessionId ? '中止中' : '中止'}</span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           );
@@ -304,6 +425,8 @@ interface AssistantProps {
   onSelectThread?: (threadId: string | null) => void;
   onNew: () => void;
   sessions: SessionSummary[];
+  eventsBySession?: Record<string, SessionEvent[]>;
+  onAbortSession?: (sessionId: string) => Promise<void>;
   groups?: ProjectGroup[];
   profiles?: AssistantProfile[];
   activeProfile?: AssistantProfile;
@@ -1086,6 +1209,8 @@ export function AssistantView({
   onSelectThread,
   onNew,
   sessions,
+  eventsBySession,
+  onAbortSession,
   groups = [],
   profiles = [],
   activeProfile,
@@ -2327,7 +2452,10 @@ export function AssistantView({
                             subtasks={job.subtasks}
                             hosts={hosts}
                             sessions={sessions}
+                            approvals={approvals}
+                            eventsBySession={eventsBySession}
                             onNative={onNative}
+                            onAbortSession={onAbortSession}
                             job={job}
                           />
                         ) : null}

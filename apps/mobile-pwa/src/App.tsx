@@ -162,6 +162,7 @@ function Workspace({
   const [capabilities, setCapabilities] = useState<SourceCapabilityProfile[]>([]);
 
   const draftHandledRef = useRef(false);
+  const hydratedSwarmSessionsRef = useRef<Set<string>>(new Set());
 
   const mergeSession = useCallback((session: SessionSummary) => {
     setSessions((prev) => {
@@ -366,6 +367,44 @@ function Workspace({
       setActiveProjectId(null);
     }
   }, [activeProjectId, groups]);
+
+  // Hydrate event history once for active swarm subtask sessions so SwarmSubtasksPanel shows live ACP briefs.
+  useEffect(() => {
+    if (wsStatus !== 'connected') return;
+    const activeExecIds = new Set<string>();
+    for (const job of jobs) {
+      if (!job.subtasks?.length) continue;
+      if (!['dispatching', 'running', 'reconnecting'].includes(job.status)) continue;
+      for (const sub of job.subtasks) {
+        activeExecIds.add(sub.executionId);
+      }
+    }
+    if (!activeExecIds.size) return;
+    for (const s of sessions) {
+      if (!s.taskId || !activeExecIds.has(s.taskId)) continue;
+      if (hydratedSwarmSessionsRef.current.has(s.sessionId)) continue;
+      if ((eventsBySession[s.sessionId]?.length ?? 0) > 0) {
+        hydratedSwarmSessionsRef.current.add(s.sessionId);
+        continue;
+      }
+      hydratedSwarmSessionsRef.current.add(s.sessionId);
+      const sid = s.sessionId;
+      void api
+        .listSessionEvents(sid)
+        .then((events) => {
+          setEventsBySession((prev) => {
+            const existing = prev[sid] ?? [];
+            if (!existing.length) return { ...prev, [sid]: events };
+            const seen = new Set(existing.map((e) => e.id));
+            const merged = [...events.filter((e) => !seen.has(e.id)), ...existing];
+            return { ...prev, [sid]: merged };
+          });
+        })
+        .catch(() => {
+          hydratedSwarmSessionsRef.current.delete(sid);
+        });
+    }
+  }, [wsStatus, jobs, sessions, eventsBySession, api]);
 
   useEffect(() => {
     try {
@@ -808,6 +847,8 @@ function Workspace({
             plans={plans}
             experiments={experiments}
             sessions={sessions}
+            eventsBySession={eventsBySession}
+            onAbortSession={handleAbort}
             groups={groups}
             profiles={effectiveProfiles}
             activeProfile={activeProfile}

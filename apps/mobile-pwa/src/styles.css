@@ -2140,6 +2140,50 @@ time { color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-
   overflow-y: auto;
   font-size: 11px;
 }
+.new-thread {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.swarm-subtask-head .badge {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.swarm-live-brief {
+  margin: 6px 0;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  font-size: 11px;
+}
+.swarm-live-phase {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.swarm-live-stale {
+  color: #b45309;
+  font-weight: 600;
+}
+.swarm-live-preview {
+  margin-top: 4px;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+  line-height: 1.4;
+}
+.swarm-subtask-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}
 @media (max-width: 600px) {
   .profile-triple-grid {
     grid-template-columns: 1fr;

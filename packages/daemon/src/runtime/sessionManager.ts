@@ -76,17 +76,18 @@ export function isSafeReadOnlyCommand(
   // Reject write/mutation/install/download indicators.
   const mutationPattern =
     /(?:^|[^0-9.])>>?(?!&)|\b(?:out-file|set-content|add-content|clear-content|remove-item|new-item|copy-item|move-item|rename-item|set-itemproperty|new-itemproperty|remove-itemproperty|stop-process|start-process|invoke-webrequest|invoke-restmethod|iwr|irm|curl|wget)\b|(?<!\.)\b(?:rm|mv|cp|del|erase|mkdir|rmdir|rd|touch|chmod|chown|truncate|tee|dd)\b|\bmd\s+[^|\n;]+|\bgit\s+(?:commit|push|reset|clean|checkout|switch|merge|rebase|cherry-pick|add|apply|rm|mv|tag)\b|\b(?:pip|pip3|npm|pnpm|yarn)\s+(?:install|uninstall|update|publish)\b|urllib\.request|requests\.(?:post|put|patch|delete)|open\([^)]*['"][wax+]|write_text\s*\(|write_bytes\s*\(|\.unlink\s*\(|\.rmdir\s*\(|shutil\.(?:rmtree|copy|move)|os\.(?:remove|unlink|rename|replace|makedirs|mkdir)|zipfile\.ZipFile\([^)]*['"][wa]/i;
-  // Allow PowerShell comparison operators like -> / -gt / -ge and safe stderr redirects 2>&1 / 2>$null.
+  // Allow PowerShell comparison operators like -> / -gt / -ge, angle-bracket placeholders like <HOME>, and safe stderr redirects 2>&1 / 2>$null.
   const sanitized = cmd
     .replace(/\b2>&1\b/g, '')
     .replace(/\b2>\s*\$null\b/gi, '')
     .replace(/->/g, '')
-    .replace(/=>/g, '');
+    .replace(/=>/g, '')
+    .replace(/<[A-Z0-9_.-]+>/g, '');
   if (mutationPattern.test(sanitized)) return false;
 
   // Must match an explicit read-only inspection verb or read-only sqlite/python pattern.
   const readOnlyPattern =
-    /\b(?:get-content|get-childitem|select-string|test-path|get-item|get-itemproperty|get-location|resolve-path|measure-object|format-list|format-table|select-object|where-object|sort-object|rg|ripgrep|findstr|type|dir|cat|ls|head|tail|wc|grep|find|stat|jq|pwd|whoami|get-date)\b|\bgit\s+(?:status|log|diff|show|branch|rev-parse)\b|\bsqlite3\b|mode=ro|query_only\s*=\s*on/i;
+    /\b(?:get-content|get-childitem|get-command|select-string|test-path|get-item|get-itemproperty|get-location|resolve-path|measure-object|format-list|format-table|select-object|where-object|sort-object|rg|ripgrep|findstr|type|dir|cat|ls|head|tail|wc|grep|find|stat|jq|pwd|whoami|get-date|sysctl)\b|\bgit\s+(?:--[a-z-]+(?:=\S+)?\s+)*(?:status|log|diff|show|branch|rev-parse|ls-files|config\s+--get|worktree\s+list)\b|\bsqlite3\b|mode=ro|query_only\s*=\s*on/i;
   return readOnlyPattern.test(cmd);
 }
 
